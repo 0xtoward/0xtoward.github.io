@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>把 DSpark 投机解码与长上下文装进全双工语音引擎 — 娄群</title>
+  <link rel="stylesheet" href="../css/style.css">
+  <link rel="stylesheet" href="../css/article.css">
+  <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("ql_theme") || "light");</script>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-inner">
+    <div class="nav-left">
+      <a href="../index.html" class="nav-logo">QL</a>
+      <span class="local-pill">Blog Paper #6 · Speculative &amp; Long Context</span>
+    </div>
+    <div class="nav-controls">
+      <a href="../index.html#writing" class="ctrl-btn" style="width:auto;padding:0 12px;">← 返回列表</a>
+      <button class="ctrl-btn" id="theme-toggle" title="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+    </div>
+  </div>
+</nav>
+
+<div class="article-shell">
+  <aside class="toc-sidebar">
+    <div class="toc-heading">目录 / Contents</div>
+    <div class="toc-list">
+      <a href="#s1">1. 全双工双脑引擎的特殊难题</a>
+      <a href="#s2">2. Thinker + Talker DSpark：不仅更快，WER 还降了</a>
+      <a href="#s3">3. Compact (Ragged) Verify 踩出来的 4 个深水 Bug</a>
+      <a href="#s4">4. 突破 8.4 分钟断连上限：多模态 KeyDiff 与 IPC 坑</a>
+      <a href="#s5">5. 跨并发逐字节确定性（Qwen3-TTS #1475）</a>
+    </div>
+  </aside>
+
+  <main class="article-main">
+    <a class="crumb" href="../index.html#writing">← 返回 Blog Papers</a>
+    <h1 class="article-title">把 DSpark 投机解码和长上下文装进全双工语音引擎：MiniCPM-o 工程深潜</h1>
+    <div class="article-meta">
+      <span>作者：娄群 (Qun Lou)</span>
+      <span>2026-10-27</span>
+      <span>预计阅读 11 分钟</span>
+      <span>关联 PR：<code>#3041</code> · <code>#3170</code> · <code>#3163</code> · <code>#2848</code> · <code>#2973</code> · <code>#1475</code></span>
+    </div>
+
+    <div class="article-lead">
+      <strong>全景总结：</strong>全双工语音对话同时向推理引擎要三样东西——更快的步速、不断流、且不能 8 分钟一到就满仓断线。本文串讲我们在 SGLang-Omni 上为 MiniCPM-o 落地的两条硬核主线：<strong>① Thinker + Talker 双级 DSpark 投机解码与 compact verify 排雷</strong>；<strong>② KVPress 滑动裁剪如何把 13 分钟多模态早期召回从 0% 拉到 73%</strong>。
+    </div>
+
+    <h2 id="s1">1. 全双工双脑引擎的特殊难题</h2>
+    <p>与纯文本 LLM 不同，MiniCPM-o 采用 Thinker（Qwen3-8B 基座）+ Talker（声学码本 AR 模型）+ Flow/HiFT（code2wav）串联。文本侧可以用一个 draft，语音输出时 Talker 却强依赖 Thinker <strong>Target 模型真实的 hidden_states 行</strong>（绝不能直接拿 draft 模型的隐状态糊弄），而 Talker 自己还要维护 codec 历史、重复次数惩罚与流式采样状态。</p>
+
+    <h2 id="s2">2. Thinker + Talker DSpark：不仅更快，WER 还降了</h2>
+    <ul>
+      <li><strong>Thinker DSpark（<a href="https://github.com/sgl-project/sglang-omni/pull/3041" target="_blank" rel="noopener">#3041</a>）</strong>：在 SpecForge 上基于 MiniCPM-o on-policy 答案微调 block-7 DSpark draft，让 Thinker 接入 SGLang V2 draft worker。关键工程边界是：每个 verify 行注入 <code>codec suppression</code> 与 <code>length_penalty</code> logits hook，并把每条被接受 token 对应的<strong>Target 真实隐状态</strong>拷入固定 CUDA Graph buffer 送给 Talker。实测 H200 <strong>单并发文本提速 1.79×–1.80×，16 并发端到端语音吞吐 +25%</strong>。</li>
+      <li><strong>Talker 原生 DSpark（<a href="https://github.com/sgl-project/sglang-omni/pull/3170" target="_blank" rel="noopener">#3170</a>）</strong>：Talker 原本独立小循环很碎、Host 同步严重。我们在 #2529 把状态留在 GPU 后，进一步在 #3170 实现全部 codec 历史/重复计数/采样参数 GPU 槽位化，编写融合 gather/update 算子、对齐原生头精度舍入与贪婪/混合采样分支的<strong>精确拒绝采样（Exact Rejection Sampling）</strong>，并把 proposal、verify、draft KV 更新全套塞进 CUDA Graph 与异步解码循环。H100 16 并发吞吐再涨 <strong>+22%</strong>，更惊喜的是 SeedTTS EN C32 <strong>WER 由 2.054% 降至 1.685%</strong>。</li>
+    </ul>
+
+    <h2 id="s3">3. Compact (Ragged) Verify 踩出来的 4 个深水 Bug</h2>
+    <p>启用 SGLang <code>SGLANG_RAGGED_VERIFY_MODE=compact</code>（按 profiled SPS 预算紧凑打包各请求不同的验证行数）后，原有异步框架的静态假设直接崩出隐蔽 Bug（<a href="https://github.com/sgl-project/sglang-omni/pull/3163" target="_blank" rel="noopener">#3163</a> 集中修复 4 项）：</p>
+    <ol>
+      <li><strong>静态 epilogue 视图被下一次 CUDA Graph 覆写</strong>：SGLang 0.5.22 的 DSpark worker 在折叠 accept 时把 <code>new_seq_lens</code> 作为静态 buffer 视图交出，下一次 replay 瞬间篡改还留在当前步异步流里待读的长度；</li>
+      <li><strong>Compact 行数变化下 Row Ownership 错位</strong>：不同请求每步校验长度不等，直接沿用旧行偏移会导致 Thinker 给 Talker 传递错行的 hidden state，我们在 OmniScheduler 与 verify 拷贝层严格绑定每请求所有权映射与独立缓冲区。</li>
+    </ol>
+
+    <h2 id="s4">4. 突破 8.4 分钟断连上限：多模态 KeyDiff 与 IPC 坑</h2>
+    <p>全双工会话原生上下文上限是 8,192 tokens：纯语音聊天大约 <strong>8.4 分钟</strong>触发 <code>context_exhausted</code>，开启每秒 1 帧摄像头更是 <strong>98 秒</strong>就爆仓断开。</p>
+    <p>在按页正确预留 KV（<a href="https://github.com/sgl-project/sglang-omni/pull/2848" target="_blank" rel="noopener">#2848</a>，修掉两处双计/漏计容量 bug）和基本滑动窗口（<a href="https://github.com/sgl-project/sglang-omni/pull/2973" target="_blank" rel="noopener">#2973</a>）之上，我们进一步把 <code>window.drop_policy</code> 插件化并落地多模态 <strong>KeyDiff（联动上游 SGLang #11829）</strong>——结果非常有戏剧性：</p>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>窗口裁剪策略</th><th class="num">印刷卡片单词</th><th class="num">印刷卡片数字</th><th class="num">视频片段问答</th><th class="num">13 分钟早期召回</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>oldest</code>（FIFO 丢最老 unit）</td><td class="num">—</td><td class="num">0 / 24（失忆）</td><td class="num">13 / 38（≈随机）</td><td class="num">0%</td></tr>
+          <tr><td><strong><code>keydiff</code>（按去 RoPE Key 余弦距筛选）</strong></td><td class="num"><strong>23 / 24</strong></td><td class="num"><strong>21 / 24</strong> (p&lt;0.0001)</td><td class="num"><strong>18 / 38</strong> (无裁剪 11/19)</td><td class="num"><strong>73%</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>原因在于背景摄像头视频 1 fps、帧与帧高度相似，在 Key 空间里离均值锚点很近而被优先淘汰；反而含关键信息的话音和印刷卡片差异大被留了下来。同时 13 分钟、23 轮裁剪不累积滞后（KeyDiff 筛选 7 ms、KV 搬移重旋转 5 ms）——此前唯一一次 1.6 秒卡顿，经过 <code>py-spy</code> 追查，竟是裁剪释放 Perception 通过 CUDA IPC 发来的 Tensor 时在 GIL 下调用 <code>cudaIpcCloseMemHandle</code> 触发驱动 ioctl 造成的（与传输层修复彻底解耦）。</p>
+
+    <h2 id="s5">5. 跨并发逐字节确定性（Qwen3-TTS #1475）</h2>
+    <p>在工程与论文储备交汇点上，我们还落地了 <a href="https://github.com/sgl-project/sglang-omni/pull/1475" target="_blank" rel="noopener">Qwen3-TTS 确定性推理模式 (#1475)</a>：梳理动态组批下算子非确定归约、Batch-size 敏感 kernel 分支以及跨步骤 RNG 状态游标污染，使多并发调度与单并发参考输出达到 PCM 逐字节对齐——这也是我们后续研究“多模态动态服务 Continuation 确定性”的一线机制基石。</p>
+
+    <div class="post-nav">
+      <a class="post-nav-card" href="osi-param-search-physics.html"><span class="post-nav-lbl">← 上一篇</span><span class="post-nav-title">OSI 与系统化搜参的物理边界</span></a>
+      <a class="post-nav-card" href="multimodal-determinism-continuation.html"><span class="post-nav-lbl">下一篇 →</span><span class="post-nav-title">Beyond Token-Level Determinism in Multimodal Serving</span></a>
+    </div>
+  </main>
+</div>
+<script src="../js/article.js"></script>
+</body>
+</html>

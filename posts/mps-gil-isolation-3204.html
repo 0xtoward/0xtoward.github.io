@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CPython GIL 饥饿、CUDA MPS 与 #3204 的 +42.7% 因果复盘 — 娄群</title>
+  <link rel="stylesheet" href="../css/style.css">
+  <link rel="stylesheet" href="../css/article.css">
+  <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("ql_theme") || "light");</script>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-inner">
+    <div class="nav-left">
+      <a href="../index.html" class="nav-logo">QL</a>
+      <span class="local-pill">Blog Paper #2 · GPU &amp; Host Runtime</span>
+    </div>
+    <div class="nav-controls">
+      <a href="../index.html#writing" class="ctrl-btn" style="width:auto;padding:0 12px;">← 返回列表</a>
+      <button class="ctrl-btn" id="theme-toggle" title="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+    </div>
+  </div>
+</nav>
+
+<div class="article-shell">
+  <aside class="toc-sidebar">
+    <div class="toc-heading">目录 / Contents</div>
+    <div class="toc-list">
+      <a href="#s1">1. 现象：为什么两个 +8% 合起来变成了 +42.7%</a>
+      <a href="#s2">2. Host 账本：每秒 10 万次 GIL 争抢与不公平唤醒</a>
+      <a href="#s3">3. GPU 账本：2.44 ms 时间片 vs MPS 0.1 µs 并发</a>
+      <a href="#s4">4. SM 分区排雷与边界：MPS 显式限额 vs CUDA 13.0 Green Context</a>
+      <a href="#s5">5. 观测踩坑：5 种 GIL 工具谁在说谎</a>
+      <a href="#s6">6. 与 SGLang Warp-Level Trace 的正交边界</a>
+    </div>
+  </aside>
+
+  <main class="article-main">
+    <a class="crumb" href="../index.html#writing">← 返回 Blog Papers</a>
+    <h1 class="article-title">单卡多进程语音流水线深潜：CPython GIL 饥饿、CUDA MPS 与 PR #3204 的 +42.7% 因果复盘</h1>
+    <div class="article-meta">
+      <span>作者：娄群 (Qun Lou)</span>
+      <span>2026-11-16</span>
+      <span>预计阅读 15 分钟</span>
+      <span>对应 PR：<a href="https://github.com/sgl-project/sglang-omni/pull/3204" target="_blank" rel="noopener">sglang-omni#3204</a></span>
+    </div>
+
+    <div class="article-lead">
+      <strong>一句话总结：</strong>单把 <code>code2wav</code> 拆进独立进程（不改 MPS），H200 C64 吞吐只涨 <strong>+8.3%</strong>；只开 CUDA MPS（不拆进程），也只涨 <strong>+6.5%</strong>。但当两件事同时打开时，H200 C64 吞吐暴涨 <strong>+42.7%</strong>（C32 +30.8%，H100 +18%–27%），10 路全双工超时单元从 <strong>83 / 57 降到 3 / 12</strong>，音质零损伤。这不是运气叠加，而是解开两条耦合阻塞链的结果。
+    </div>
+
+    <h2 id="s1">1. 现象：为什么两个 +8% 合起来变成了 +42.7%</h2>
+    <p>在 MiniCPM-o 4.5 原本的架构里，Talker 和 <code>code2wav</code> 共享同一个 Python 进程。而在多阶段模型跑高并发时，性能同时被两件事卡脖子：<strong>① Host 侧两根线程互抢 GIL</strong>；<strong>② GPU 侧多进程之间按 2.4 ms 时间片串行切换</strong>。只修其中一根，另一根立刻顶成新的硬瓶颈。</p>
+
+    <div class="figure-box">
+      <svg viewBox="0 0 860 220" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, sans-serif">
+        <rect width="860" height="220" rx="12" fill="var(--diagram-bg)"/>
+        <!-- 4 quadrants -->
+        <rect x="24" y="28" width="188" height="156" rx="10" fill="var(--diagram-box)" stroke="var(--diagram-stroke)"/>
+        <text x="118" y="56" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">① Baseline</text>
+        <text x="118" y="80" text-anchor="middle" font-size="11.5" fill="var(--rose)">GIL 互抢 + 2.4ms 时间片</text>
+        <text x="118" y="114" text-anchor="middle" font-size="22" font-weight="700" fill="var(--text-primary)">108.4</text>
+        <text x="118" y="136" text-anchor="middle" font-size="11" fill="var(--text-muted)">audio s/s (H200 C64)</text>
+
+        <rect x="234" y="28" width="188" height="156" rx="10" fill="var(--diagram-box)" stroke="var(--diagram-stroke)"/>
+        <text x="328" y="56" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">② 只开 MPS</text>
+        <text x="328" y="80" text-anchor="middle" font-size="11.5" fill="#b45309">GPU 等待中 29% 在等 GIL</text>
+        <text x="328" y="114" text-anchor="middle" font-size="22" font-weight="700" fill="var(--text-primary)">115.4 (+6.5%)</text>
+        <text x="328" y="136" text-anchor="middle" font-size="11" fill="var(--text-muted)">瓶颈被推给 Host</text>
+
+        <rect x="444" y="28" width="188" height="156" rx="10" fill="var(--diagram-box)" stroke="var(--diagram-stroke)"/>
+        <text x="538" y="56" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">③ 只拆独立进程</text>
+        <text x="538" y="80" text-anchor="middle" font-size="11.5" fill="#b45309">无 GIL 竞争但 GPU 仍时间片</text>
+        <text x="538" y="114" text-anchor="middle" font-size="22" font-weight="700" fill="var(--text-primary)">117.4 (+8.3%)</text>
+        <text x="538" y="136" text-anchor="middle" font-size="11" fill="var(--text-muted)">瓶颈留在 Context Switch</text>
+
+        <rect x="654" y="28" width="184" height="156" rx="10" fill="var(--diagram-box)" stroke="#0071e3" stroke-width="2"/>
+        <text x="746" y="56" text-anchor="middle" font-size="13" font-weight="700" fill="#0071e3">④ 独立进程 + MPS</text>
+        <text x="746" y="80" text-anchor="middle" font-size="11.5" fill="#0f766e">GIL wait 4–5% · 并发 SM</text>
+        <text x="746" y="114" text-anchor="middle" font-size="22" font-weight="700" fill="#0071e3">154.8 (+42.8%)</text>
+        <text x="746" y="136" text-anchor="middle" font-size="11" fill="var(--text-muted)">H200 C64: +42.7% QPS</text>
+      </svg>
+      <div class="figure-cap">图 1 · H200 C64 四象限消融实验（3 轮交替 Fresh Server 中位数，SeedTTS EN 1,088 条）</div>
+    </div>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>硬件</th><th class="num">并发</th><th class="num">基线 → PR #3204 (req/s)</th><th class="num">涨幅 [95% CI]</th><th class="num">P95 延迟</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>H100 80GB</td><td class="num">C1</td><td class="num">3.66 → 3.29</td><td class="num">−10.1% [−10.7, −9.5]</td><td class="num">0.39 → 0.43 s</td></tr>
+          <tr><td>H100 80GB</td><td class="num">C32</td><td class="num">23.22 → 27.42</td><td class="num"><strong>+18.1%</strong> [+17.3, +19.0]</td><td class="num">1.80 → 1.55 s</td></tr>
+          <tr><td>H100 80GB</td><td class="num">C64</td><td class="num">28.23 → 35.75</td><td class="num"><strong>+26.7%</strong> [+24.8, +28.5]</td><td class="num">2.78 → 2.19 s</td></tr>
+          <tr><td>H200 141GB</td><td class="num">C32</td><td class="num">20.53 → 26.86</td><td class="num"><strong>+30.8%</strong> [+29.1, +32.5]</td><td class="num">2.06 → 1.59 s</td></tr>
+          <tr><td>H200 141GB</td><td class="num">C64</td><td class="num">24.19 → 34.53</td><td class="num"><strong>+42.7%</strong> [+41.2, +44.2]</td><td class="num">2.89 → 2.21 s</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>注意 C1 是个明确反例：只有一个请求在飞时没有跨阶段可重叠，开 MPS 反增调度 overhead 导致 <code>−10.1%</code>，因此同时保留了 <code>--mps off</code> 作为低负载推荐开关。</p>
+
+    <h2 id="s2">2. Host 账本：每秒 10 万次 GIL 争抢与不公平唤醒</h2>
+    <p>PyTorch 在每个算子进入 C++ 前释放 GIL、返回时重新拿回。因此一条忙碌的调度线程每秒钟要抢占大约 <strong>10<sup>5</sup> 次 GIL</strong>，每次持锁约 <strong>4 µs</strong>——换言之，一个 step 的 Host GIL 代价直接正比于<strong>launch 了多少个 kernel</strong>，而不取决于 Python 写了多复杂的循环。</p>
+    <p>更致命的是 CPython GIL 并不保证先到先得：刚释放 GIL 的线程极其容易在唤醒等待者之前自己抢回来。Nsight Systems <code>--trace=python-gil</code>（C32）抓出的因果数据非常震撼：</p>
+    <ul>
+      <li>在单进程、不开 MPS 时，GPU 闲置间隙中“下一棒发射线程正在等 GIL”的比例占 <strong>16–17%</strong>；</li>
+      <li>如果在<strong>不拆进程的情况下强开 MPS</strong>，GPU 算得更快，Host 争抢立刻恶化——等待比例反而飙升到 <strong>28.9% / 24.1%</strong>；</li>
+      <li>拆进程 + 开 MPS 后，这个比例直接骤降到 <strong>5.0% / 3.8%</strong>，H200 C32 Talker 的实际解码速率从 <code>494 → 1,022 steps/s</code>。</li>
+    </ul>
+    <p>此外，我们还用同轴 trace 抓出了一个平均值绝对看不出来的隐形大坑：全双工下若 <code>perception → think</code> 走 CUDA IPC，接收方销毁共享张量时会在持有 GIL 的状态下调用 <code>cudaIpcCloseMemHandle</code> 陷入驱动 <code>ioctl</code>，单次竟然能锁死整个 Thinker 进程 <strong>0.47–1.39 秒</strong>。在那一跃点改用 Host Memory 后，超时单元当场从 <code>89 / 18</code> 降到 <code>4 / 8</code>。</p>
+
+    <h2 id="s3">3. GPU 账本：2.44 ms 时间片 vs MPS 0.1 µs 并发</h2>
+    <p>用一个自旋读 GPU 硬件时钟的探针核函数可以直观看到：关闭 MPS 时，同一张 GPU 上不同进程的 CUDA Context 只能在约 <strong>2.44 ms</strong> 的粗粒度时间片之间轮换；打开 MPS 后，缝隙缩到 <strong>0.1–0.2 µs</strong>。未开 MPS 时你在 Trace 里看到 Thinker 某个 <code>nvjet 384×8</code> GEMM 耗时 <code>2,131 µs</code>，其实大部分时间是被系统挂起了，开 MPS 后它的真实耗时只有 <code>430 µs</code>（相对地，小 FlashAttention/SDPA kernel 因共享 SM 略微变慢，但整卡 SM active 比例从 49–56% 拉升到 <strong>69–73%</strong>）。</p>
+
+    <h2 id="s4">4. SM 分区排雷与边界：MPS 显式限额 vs CUDA 13.0 Green Context</h2>
+    <p>直觉上很多人希望“把 SM 静态切几份给不同 Stage”来实现延迟隔离。这里必须先厘清一个常被混为一谈的前提：<strong>默认无约束的共享 MPS（100%，不显式设 SM 限额）是完全安全的，不会触发任何数值错误</strong>；且 <strong>MPS（跨进程共享，解决 Python 多进程逃离 GIL）</strong> 与 <strong>CUDA Green Context（同进程内硬件 TPC 空间切分）</strong> 本身面向不同场景，不能简单混用或互相替代。</p>
+    <p>在 H200（132 SM，PyTorch 2.14.1+cu130，<code>libcublas.so.13:130101</code>）上用 CPU 固定种子 + FP32 真值对照，我们系统性补测了 20 档 MPS 显式限额（<code>CUDA_MPS_ACTIVE_THREAD_PERCENTAGE</code>）、16 档真 CUDA 13.0 Green Context（<code>cuGreenCtxCreate</code>）以及 2D 算力/带宽干扰矩阵，得出三条清晰边界：</p>
+    <ul>
+      <li><strong>只在“显式给 MPS 设 SM 上限”时踩 cuBLAS 13.1.1 雷区</strong>：当 <code>active_thread_percentage</code> 或静态分区把进程可见的 <code>multiProcessorCount</code> 改成非 132 的数值（如 <code>40 / 52 / 56 / 72 / 80 / 104 / 112</code>）时，19 个降配档位里有 <strong>14 档（73.7%）会静默算错 BF16 / FP16 GEMM</strong>（甚至连 8 的倍数 56/72/104/112 照挂；实测 Hopper <strong>FP8 <code>_scaled_mm</code> 在完全相同的 10 档上 54/54 失效且零 <code>NaN</code>，吐出高达 223.7% 相对误差的有限垃圾数</strong>），而 FP32/TF32 480/480 全部通过；只有 6 档（<code>12 / 32 / 66 / 118 / 124 / 132</code> SM）全形状安全。但只要<strong>不显式降配 SM（默认 100% 共享 MPS）</strong>，<code>multiProcessorCount=132</code>，完全安全。</li>
+      <li><strong>真 CUDA 13.0 Green Context 不触发该 bug，但不能替代 MPS 逃离 GIL</strong>：用 <code>cuDevSmResourceSplitByCount</code> + <code>cuGreenCtxCreate</code> 从 <code>8</code> 到 <code>120</code> SM 全扫 16 档，BF16/FP16 <strong>768/768 全通过</strong>、FP8 也 100% 通过（<code>max_rel = 0.0034</code>）——原因是 Green Context 对 cuBLAS 仍报告完整 <code>132</code> SM（走经验证的 132-SM 内核表），仅在硬件调度层掩码 TPC。但它只工作在<strong>单进程内</strong>，无法替代多进程 MPS 消除 CPython GIL（同卡实测仅 1–2 个纯 Python 后台线程就能把 32 连小 GEMM 的 Eager 耗时从 <code>366 µs</code> 拖爆 485×–1,040× 到 <code>178–381 ms</code>）。</li>
+      <li><strong>吞吐 vs 尾延迟的真实权衡（常规多阶段吞吐仍是共享 MPS 更优）</strong>：静态切 SM 会降低单租户峰值吞吐（Green Context <code>64/68</code> 对重算力背景仅 <code>433.5 TFLOP/s</code>，低于无约束共享的 <code>587–665 TFLOP/s</code>；且 <code>96→120 SM</code> 因 132-SM wave quantization 出现平台期）。因此对 MiniCPM-o 这样短促错峰的轻/中负载，PR #3204 <strong>保持无约束共享 MPS 100% 仍是吞吐最优解</strong>。只有当同卡出现<strong>持续满载的 4+ TB/s DRAM 带宽洪峰或重 Prefill 邻居</strong>（此时无约束共享流/MPS 100% 会把前景 <code>97 µs</code> 微突发拖到 <code>1,513–1,523 µs</code>，比不开 MPS 还慢 5.3×），同进程 Green Context <code>64/68</code>（<code>101.5–104.0 µs</code>, <code>p99 ≤ 122 µs</code>，并把双流 compute+copy 重叠度 <code>η</code> 从 <code>+0.04</code> 提到 <code>+0.74</code>）才显现出用少量总吞吐换极端尾延迟隔离的价值。</li>
+    </ul>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>隔离形态（H200, 132 SM）</th><th>跨进程逃离 GIL</th><th>cuBLAS 13.1.1 数值安全</th><th class="num">前景微突发 p50 / p99（重算力）</th><th class="num">前景微突发 p50 / p99（4.1 TB/s HBM 拷贝）</th><th class="num">背景吞吐（算力 / HBM）</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>无 MPS（硬件时间片）</td><td>支持</td><td>100% 安全（132 SM）</td><td class="num">835.7 / 994.0 µs</td><td class="num">289.6 / 294.8 µs</td><td class="num">549 TF/s · 3.69 TB/s</td></tr>
+          <tr><td><strong>共享 MPS 100%（PR #3204 默认）</strong></td><td><strong>支持</strong></td><td><strong>100% 安全（132 SM）</strong></td><td class="num">622.6 / 845.6 µs</td><td class="num">1,523.2 / 1,541.7 µs</td><td class="num"><strong>587 TF/s · 4.15 TB/s</strong></td></tr>
+          <tr><td>MPS 显式限额 50%（66 SM 白名单）</td><td>支持</td><td>仅 6 档安全（74% 档位算错）</td><td class="num">156.2 / 194.0 µs</td><td class="num">140.8 / 158.3 µs</td><td class="num">368 TF/s · 3.61 TB/s</td></tr>
+          <tr><td>CUDA 13.0 Green Context（64/68 SM）</td><td>仅单进程内</td><td>100% 安全（BF16/FP16/FP8）</td><td class="num"><strong>101.5 / 121.4 µs</strong></td><td class="num"><strong>104.0 / 122.1 µs</strong></td><td class="num">434 TF/s · 3.67 TB/s</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="s5">5. 观测踩坑：5 种 GIL 工具谁在说谎</h2>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>工具 / 方式</th><th>它实际读的是什么</th><th>C32 Wait 读数</th><th>对服务性能的扰动</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Blocking <code>py-spy --native --idle</code></td><td>逐个停线程取栈</td><td>~36%（互相阻塞连环虚高）</td><td>吞吐暴跌 <strong>−30–55%</strong></td></tr>
+          <tr><td><code>gilknocker</code> 探针</td><td>自己睡 1.05ms 后抢 GIL</td><td>~5%（分母全是自己 sleep）</td><td>极小，但新人不公平放大等待</td></tr>
+          <tr><td>Non-blocking <code>py-spy --gil</code></td><td>只读持锁者标记</td><td>无 wait 数据（持锁 38% 准）</td><td>极小，可读持锁全貌</td></tr>
+          <tr><td><strong>Nsight <code>--trace=python-gil</code></strong></td><td>libc hook 全部真实阻塞等待</td><td><strong>12.8% / 11.9%</strong></td><td>~2%（可与 CUDA 流同轴对齐）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="s6">6. 与 SGLang Warp-Level Trace 的正交边界</h2>
+    <p>写到这里，一定要回答一个很容易混淆的问题：既然主干 SGLang 已经有了精细到 <strong>Warp 级别（Intra-Kernel）</strong> 的 trace（例如观察 Kernel 内部 TMA 搬运、WGMMA 计算、scoreboard stall 或 clock64 时间线），那像 PR #3204 这样盯着 Host GIL 和跨进程 MPS 的分析还过时了吗？</p>
+    <div class="callout good">
+      <strong>结论：两者位于完全正交的可观测性层级——先清 Kernel 外，再压 Kernel 内</strong>
+      <ul>
+        <li><strong>Warp-Level Trace（L1 Kernel 内部）</strong>：回答“GPU <strong>已经开始跑这个 Kernel 之后</strong>，SM 里的 Tensor Core 与搬运 warp 为何没打满算力”。它对 8B–671B 大算子、SM100 MLA/GEMM 极其关键。</li>
+        <li><strong>PR #3204 剖析体系（Kernel 外部与跨进程边界）</strong>：解决的是“GPU 根本<strong>还没收到下一发 Kernel</strong> 的 30%–50% 空窗期去哪了”。在多阶段 0.5B–8B 语音服务里，主杀手是 CPython GIL、CUDA Context 2.4 ms 轮转和跨进程 <code>cudaIpcCloseMemHandle</code>。</li>
+        <li>真正理想的下一代全栈工具链，正是把<strong>左端 Nsight GIL / IPC 事件</strong>与<strong>右端 Warp-Level Intra-Kernel Trace</strong>拼到同一条纳秒级时间轴上。</li>
+      </ul>
+    </div>
+
+    <div class="post-nav">
+      <a class="post-nav-card" href="blackbox-stage-boundaries.html"><span class="post-nav-lbl">← 上一篇</span><span class="post-nav-title">把模块边界做成可调参数：五轴黑箱解剖</span></a>
+      <a class="post-nav-card" href="llm-inference-overlap-7-levels.html"><span class="post-nav-lbl">下一篇 →</span><span class="post-nav-title">LLM 与 Omni 推理侧 Overlap 七层实战图谱</span></a>
+    </div>
+  </main>
+</div>
+<script src="../js/article.js"></script>
+</body>
+</html>

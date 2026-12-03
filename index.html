@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Qun Lou | Multimodal &amp; Agentic AI Systems</title>
+  <link rel="stylesheet" href="css/style.css">
+  <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("ql_theme") || "light");</script>
+</head>
+<body>
+
+<div class="wrapper">
+  <!-- Minimal Light Classic Left Sidebar -->
+  <aside class="sidebar">
+    <a class="avatar" href="#about"><img src="assets/photo.jpg?v=2" alt="Qun Lou"></a>
+    <h1>Qun Lou</h1>
+    <div class="en-name">娄群</div>
+    <div class="position"><span style="color:var(--text-muted);font-weight:400;">Collaborator</span> @ SGLang-Omni</div>
+    <div class="affiliation">M.S. CS, UC Riverside · B.E., HUST</div>
+    <a class="email" href="mailto:qlou005@ucr.edu">qlou005@ucr.edu</a>
+
+    <div class="social-icons">
+      <a href="https://scholar.google.com/citations?user=i_q_IYsAAAAJ&amp;hl=en" target="_blank" rel="noopener" title="Google Scholar">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3 1 9l11 6 9-4.91V17h2V9L12 3zm-7 9.18V16c0 2.21 3.13 4 7 4s7-1.79 7-4v-3.82L12 16l-7-3.82z"/></svg>
+      </a>
+      <a href="https://github.com/0xtoward" target="_blank" rel="noopener" title="GitHub @0xtoward">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.09 3.29 9.4 7.86 10.92.58.11.79-.25.79-.55v-1.95c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.17 1.18a10.9 10.9 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.13v3.16c0 .31.21.67.8.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+      </a>
+      <a href="mailto:qlou005@ucr.edu" title="Email">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="22 6 12 13 2 6"/></svg>
+      </a>
+    </div>
+
+    <nav class="side-nav">
+      <a href="#about" class="active">About</a>
+      <a href="#writing">Writing (7)</a>
+      <a href="#publications">Publications</a>
+      <a href="#systems">Open Source &amp; Contests</a>
+      <a href="#education">Education</a>
+    </nav>
+
+    <div class="side-controls">
+      <button class="ctrl-pill" id="theme-toggle" title="Toggle Light/Dark">
+        <span class="icon-sun">Light Mode</span><span class="icon-moon">Dark Mode</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Right Main Content Column -->
+  <main class="content">
+    <section id="about">
+      <h2>About</h2>
+      <p>I am Qun Lou, a Core Maintainer (Collaborator) of <strong>SGLang-Omni</strong>. My work focuses on low-latency multimodal and full-duplex speech inference systems, multi-stage CUDA Graphs and CUDA MPS isolation, DSpark speculative decoding, deterministic serving, physics-grounded parameter search, and sandboxed agentic evaluation harnesses.</p>
+      <p>Previously, I received my M.S. in Computer Science from the <strong>University of California, Riverside</strong> and my B.E. in Information Security from <strong>Huazhong University of Science and Technology (HUST)</strong>.</p>
+    </section>
+
+    <section id="writing">
+      <h2>Technical Writing &amp; Research Notes</h2>
+      <div class="blog-filters">
+        <button class="filter-btn active" data-filter="all">All (7)</button>
+        <button class="filter-btn" data-filter="architecture">Architecture</button>
+        <button class="filter-btn" data-filter="gpu">GPU &amp; Runtime</button>
+        <button class="filter-btn" data-filter="determinism">Determinism</button>
+        <button class="filter-btn" data-filter="eval">OSI &amp; Eval</button>
+      </div>
+
+      <ul class="post-list">
+        <li class="post-row" data-cat="architecture">
+          <span class="post-date">2026-11-29</span>
+          <div>
+            <a class="post-link" href="posts/blackbox-stage-boundaries.html">Making Module Boundaries Tunable Parameters: A 5-Axis Black-Box Dissection of SGLang-Omni</a>
+            <p class="post-summary">Dissecting inputs, StageConfig boundaries, 5-tier transport auto-inference, payload shapes (1 B text path vs. 527 KiB hidden path), and how tensor device placement silently switches CUDA IPC to shared memory.</p>
+          </div>
+        </li>
+
+        <li class="post-row" data-cat="eval">
+          <span class="post-date">2026-11-25</span>
+          <div>
+            <a class="post-link" href="posts/review-bot-pu-eval.html">Why Historical PR Comments Lie to Review Bot Benchmarks: 21k PRs, PU Bias &amp; 258 Sandboxed Runs</a>
+            <p class="post-summary">Empirical breakdown of 21,123 PRs and 121 latent bugs (84.3% silent) across SGLang, SGLang-Omni, and vLLM-Omni; macOS Seatbelt zero-leak sandbox; and a 4-stage heterogeneous consensus + verifier funnel (88.5% F1 on ReviewBench 4D).</p>
+          </div>
+        </li>
+
+        <li class="post-row" data-cat="gpu">
+          <span class="post-date">2026-11-16</span>
+          <div>
+            <a class="post-link" href="posts/mps-gil-isolation-3204.html">Single-GPU Multi-Process Speech Pipelines: CPython GIL Starvation, CUDA MPS, Green Context Boundaries &amp; PR #3204 (+42.7%)</a>
+            <p class="post-summary">Why process isolation (+8%) and MPS (+6%) stall alone yet yield +42.7% QPS together on H200; cuBLAS 13.1.1 explicit SM-cap pitfalls (safe under default 100% MPS) vs. intra-process CUDA 13.0 Green Context throughput/tail-latency tradeoffs; and orthogonality to warp-level traces.</p>
+          </div>
+        </li>
+
+        <li class="post-row" data-cat="eval">
+          <span class="post-date">2026-11-09</span>
+          <div>
+            <a class="post-link" href="posts/osi-param-search-physics.html">When Agents Tune Performance: Eval Hygiene, Busy Density (d, h) &amp; Physical Bounds of Param Search</a>
+            <p class="post-summary">Anatomy of the OSI 5-role harness and 27 rolling gates, paired with Qwen3-TTS H200 probes (d=0.87, h=0.068), collision law 2/(1+h), MVA capacity calibration, TTFA+b goodput, and a 98-cell Drama 3 factorial search.</p>
+          </div>
+        </li>
+
+        <li class="post-row" data-cat="gpu">
+          <span class="post-date">2026-10-27</span>
+          <div>
+            <a class="post-link" href="posts/speculative-full-duplex-minicpmo.html">Shipping DSpark Speculative Decoding &amp; Multi-Modal KVPress Inside Full-Duplex MiniCPM-o</a>
+            <p class="post-summary">End-to-end Thinker &amp; Talker DSpark speculative decoding (#3041, #3170; H100 +22% and WER 2.054%→1.685%), 4 compact verify buffer bugs (#3163), and multimodal KeyDiff KVPress lifting 13-min recall from 0% to 73%.</p>
+          </div>
+        </li>
+
+        <li class="post-row" data-cat="determinism,gpu">
+          <span class="post-date">2026-10-06</span>
+          <div>
+            <a class="post-link" href="posts/multimodal-determinism-continuation.html">Beyond Token-Level Determinism: Batch Invariance, Acoustic State Closure &amp; Continuation in Multimodal Serving</a>
+            <p class="post-summary">Why a deterministic LLM backbone is not a deterministic speech/video pipeline: summation order set by batch shape, drift that text absorbs but continuous stages accumulate, four leak points closed in a byte-exact TTS case study (#1475), a measured H200 heatmap showing deterministic flags ≠ batch invariance, and continuation state closure. Graphical abstract + 6 figures · EN / 中文.</p>
+          </div>
+        </li>
+
+        <li class="post-row" data-cat="gpu,architecture">
+          <span class="post-date">2026-09-18</span>
+          <div>
+            <a class="post-link" href="posts/llm-inference-overlap-7-levels.html">From Tensor-Core Tiles to Speech Pipelines: A Seven-Level Field Guide to Overlap in Inference</a>
+            <p class="post-summary">Overlap from first principles: why it can at best turn a sum into a max, four mechanisms (concurrency, pipelining, fusion, scheduling), one double-buffering pattern at seven scales from tensor-core tiles to multi-stage speech pipelines, when η goes negative, and why speech pipelines flip the intuitions. Graphical abstract + 7 figures · EN / 中文.</p>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <section id="publications">
+      <h2>Publications</h2>
+      <ul class="pub-list">
+        <li class="pub-item">
+          <span class="pub-venue">NeurIPS 2026<br>D&amp;B Track</span>
+          <div>
+            <div class="pub-title">OS-Omni: Benchmarking Generalist Computer-Using Agents on Long-Horizon Workflows Across Platforms</div>
+            <div class="pub-authors">Hui Shen, ..., <strong>Qun Lou</strong>, ..., Ngai Wong · <a href="https://arxiv.org/abs/2611.34232" target="_blank" rel="noopener">[arXiv:2611.34232]</a></div>
+            <p class="pub-desc">Live 6-platform benchmark (Windows, Ubuntu, macOS, iOS, Android, Web; avg. 67.5 steps) with reproducible initialization and executable final-state evaluators, revealing a &gt;25 pt agent-human gap on iOS and macOS.</p>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <section id="systems">
+      <h2>Open-Source Systems &amp; Competitions</h2>
+      <ul class="clean-list">
+        <li><strong>SGLang-Omni Core Engineering</strong>: MiniCPM-o async decode &amp; default CUDA MPS + code2wav process isolation (<a href="https://github.com/sgl-project/sglang-omni/pull/2529" target="_blank" rel="noopener">#2529</a>, <a href="https://github.com/sgl-project/sglang-omni/pull/3204" target="_blank" rel="noopener">#3204</a>, <a href="https://github.com/sgl-project/sglang-omni/pull/4842" target="_blank" rel="noopener">#4842</a>); Thinker &amp; Talker DSpark speculative decoding (<a href="https://github.com/sgl-project/sglang-omni/pull/3041" target="_blank" rel="noopener">#3041</a>, <a href="https://github.com/sgl-project/sglang-omni/pull/3170" target="_blank" rel="noopener">#3170</a>, <a href="https://github.com/sgl-project/sglang-omni/pull/3163" target="_blank" rel="noopener">#3163</a>); pluggable KVPress long-context window (<a href="https://github.com/sgl-project/sglang-omni/pull/2848" target="_blank" rel="noopener">#2848</a>, <a href="https://github.com/sgl-project/sglang-omni/pull/2973" target="_blank" rel="noopener">#2973</a>); byte-exact Qwen3-TTS determinism (<a href="https://github.com/sgl-project/sglang-omni/pull/1475" target="_blank" rel="noopener">#1475</a>); 8-shard hosted CPU CI &amp; fail-closed fork security gate (<a href="https://github.com/sgl-project/sglang-omni/pull/4578" target="_blank" rel="noopener">#4578</a>, <a href="https://github.com/sgl-project/sglang-omni/pull/4791" target="_blank" rel="noopener">#4791</a>).</li>
+        <li><strong>Liger-Kernel Fused Triton Kernels</strong>: Implemented fused forward/backward PolyNorm Triton kernel achieving 12× speedup over eager PyTorch (<a href="https://github.com/linkedin/Liger-Kernel/pull/901" target="_blank" rel="noopener">Liger #901</a>).</li>
+        <li><strong>OpenBMB × Ascend Multimodal Inference Optimization</strong> (2026.08–09 · 2*th / 900+ teams): Optimized MiniCPM-o 3-stage speech pipeline on Ascend 910C via NPU Graph, operator fusion, and communication overlap (~4.5× single-stream speedup).</li>
+        <li><strong>SOAR Single-GPU Inference Competition</strong> (2026.04–05 · 23rd / 300+ teams): Optimized hybrid-attention MiniCPM-SALA on Blackwell single GPU via nvfp4-marlin, KV quantization, and speculative decoding (~2.7× speedup).</li>
+      </ul>
+    </section>
+
+    <section id="education">
+      <h2>Education</h2>
+      <div class="exp-row">
+        <span class="exp-date">2021.09 – 2023.12</span>
+        <div><strong>UC Riverside</strong> · M.S. in Computer Science</div>
+      </div>
+      <div class="exp-row">
+        <span class="exp-date">2016.09 – 2020.06</span>
+        <div><strong>Huazhong University of Science and Technology (HUST)</strong> · B.E. in Information Security</div>
+      </div>
+    </section>
+
+    <footer class="site-footer">
+      Template inspired by <a href="https://github.com/yaoyao-liu/minimal-light" target="_blank" rel="noopener">minimal-light</a> (CC0-1.0) · Qun Lou
+    </footer>
+  </main>
+</div>
+
+<script src="js/main.js"></script>
+</body>
+</html>

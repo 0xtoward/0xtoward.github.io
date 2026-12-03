@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>把模块边界做成可调参数：SGLang-Omni 五轴黑箱解剖 — 娄群</title>
+  <link rel="stylesheet" href="../css/style.css">
+  <link rel="stylesheet" href="../css/article.css">
+  <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("ql_theme") || "light");</script>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-inner">
+    <div class="nav-left">
+      <a href="../index.html" class="nav-logo">QL</a>
+      <span class="local-pill">Blog Paper #1 · Architecture</span>
+    </div>
+    <div class="nav-controls">
+      <a href="../index.html#writing" class="ctrl-btn" style="width:auto;padding:0 12px;">← 返回列表</a>
+      <button class="ctrl-btn" id="theme-toggle" title="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+    </div>
+  </div>
+</nav>
+
+<div class="article-shell">
+  <aside class="toc-sidebar">
+    <div class="toc-heading">目录 / Contents</div>
+    <div class="toc-list">
+      <a href="#s1">1. 反转：为什么看黑箱比看算子更有信息量</a>
+      <a href="#s2">2. 轴① 输入真相：你以为测长音频，其实在测切句器</a>
+      <a href="#s3">3. 轴② 边界：<code>process</code> 只是一个字符串</a>
+      <a href="#s4">4. 轴③&amp;④ 过线真相：<code>1 B</code> vs <code>527 KiB</code> 与联合矩阵</a>
+      <a href="#s5">5. 三轴合一：可配置的工程边界</a>
+    </div>
+  </aside>
+
+  <main class="article-main">
+    <a class="crumb" href="../index.html#writing">← 返回 Blog Papers</a>
+    <h1 class="article-title">把模块边界做成可调参数：SGLang-Omni 五轴黑箱解剖</h1>
+    <div class="article-meta">
+      <span>作者：娄群 (Qun Lou)</span>
+      <span>2026-11-29</span>
+      <span>预计阅读 14 分钟</span>
+      <span>实证源码：sglang-omni 真实编译拓扑 + <code>extract_tensors</code></span>
+    </div>
+
+    <div class="article-lead">
+      <strong>核心结论：</strong>当不再盯着 Attention、Flow Matching 或 Vocoder 内部的数学公式，而是把每个 <code>StageConfig</code> 当作黑箱、沿着五根轴解剖数据时，会看到多模态服务框架最惊艳的设计：<strong>SGLang-Omni 把“模块边界在哪里、边界上过什么数据、通过什么物理介质传递”全部做成了可配置参数，而不是写死在代码里的事实。</strong>
+    </div>
+
+    <h2 id="s1">1. 反转：为什么看黑箱比看算子更有信息量</h2>
+    <p>很多源码分析一上来就扎进单个模型的前向计算，结果下周合入几个 Kernel 优化 PR，笔记就过时了一半。而在多模态推理框架里，真正决定系统吞吐上限、尾延迟和工程自由度的，往往不是某层 MLP，而是黑箱与黑箱之间的五个问题：</p>
+    <ol>
+      <li><strong>输入真相</strong>：入口到底喂给了模型什么分布、什么长度的数据？</li>
+      <li><strong>边界定义</strong>：Stage、Process、CUDA Context 和 Cache 是怎么划分的？</li>
+      <li><strong>传输机制</strong>：控制面和张量数据面分别走什么链路？</li>
+      <li><strong>过线形状</strong>：跨过边界的到底是一段 text ID、一坨隐状态，还是一张稀疏编码矩阵？</li>
+      <li><strong>分批节奏</strong>：上下游的 batch size、chunk 步长与触发时机是否对齐？</li>
+    </ol>
+
+    <div class="figure-box">
+      <svg viewBox="0 0 880 255" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, sans-serif">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0071e3"/>
+          </marker>
+        </defs>
+        <rect x="0" y="0" width="880" height="255" rx="12" fill="var(--diagram-bg)"/>
+        <!-- Boxes -->
+        <rect x="24" y="40" width="175" height="92" rx="10" fill="var(--diagram-box)" stroke="var(--diagram-stroke)" stroke-width="1.5"/>
+        <text x="111" y="68" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">Preprocessing</text>
+        <text x="111" y="88" text-anchor="middle" font-size="11" fill="var(--text-muted)">Mel + prompt_ids</text>
+        <text x="111" y="106" text-anchor="middle" font-size="11" fill="#0071e3">fan-out 无复制</text>
+
+        <rect x="260" y="18" width="165" height="62" rx="10" fill="var(--diagram-box)" stroke="var(--diagram-stroke)" stroke-width="1.5"/>
+        <text x="342" y="45" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--text-primary)">Audio Encoder</text>
+        <text x="342" y="64" text-anchor="middle" font-size="11" fill="var(--text-muted)">[1, 1500, 4096] bf16</text>
+
+        <rect x="260" y="138" width="180" height="84" rx="10" fill="var(--diagram-box)" stroke="#0071e3" stroke-width="1.8"/>
+        <text x="350" y="166" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">Thinker (LLM)</text>
+        <text x="350" y="186" text-anchor="middle" font-size="11" fill="var(--text-muted)">merge_for_thinker</text>
+        <text x="350" y="205" text-anchor="middle" font-size="11" fill="#0f766e">export hidden + text</text>
+
+        <rect x="560" y="34" width="210" height="68" rx="10" fill="var(--diagram-box)" stroke="#0f766e" stroke-width="1.6"/>
+        <text x="665" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">Decode (Text Path)</text>
+        <text x="665" y="82" text-anchor="middle" font-size="11" fill="#0f766e">pop extra_model_outputs → 1 B</text>
+
+        <rect x="560" y="142" width="285" height="82" rx="10" fill="var(--diagram-box)" stroke="#b45309" stroke-width="1.6"/>
+        <text x="702" y="169" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">Talker → Code2Wav (Speech)</text>
+        <text x="702" y="189" text-anchor="middle" font-size="11" fill="#b45309">hidden [64,4096] = 527,168 B</text>
+        <text x="702" y="208" text-anchor="middle" font-size="11" fill="var(--text-muted)">device=="cpu" ⇒ SHM · cuda ⇒ IPC</text>
+
+        <!-- Arrows -->
+        <line x1="199" y1="68" x2="255" y2="50" stroke="#0071e3" stroke-width="1.6" marker-end="url(#arr)"/>
+        <text x="218" y="42" font-size="10.5" fill="var(--text-muted)">1.5 MB</text>
+
+        <line x1="199" y1="108" x2="255" y2="165" stroke="#0071e3" stroke-width="1.6" marker-end="url(#arr)"/>
+        <text x="198" y="156" font-size="10.5" fill="#0071e3">2.88 KB</text>
+
+        <line x1="342" y1="80" x2="342" y2="132" stroke="#0071e3" stroke-width="1.6" marker-end="url(#arr)"/>
+        <text x="352" y="112" font-size="10.5" fill="#0071e3">12 MB</text>
+
+        <line x1="440" y1="160" x2="554" y2="74" stroke="#0f766e" stroke-width="1.7" marker-end="url(#arr)"/>
+        <text x="478" y="96" font-size="11" font-weight="700" fill="#0f766e">498 B + 1 B</text>
+
+        <line x1="440" y1="184" x2="554" y2="184" stroke="#b45309" stroke-width="1.8" marker-end="url(#arr)"/>
+        <text x="497" y="174" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">907 B + 527 KB</text>
+      </svg>
+      <div class="figure-cap">图 1 · MiniCPM-o 实测跨 Stage 控制面 vs 数据面字节分布（hidden=4096, bf16, 180 prompt / 64 output tokens）</div>
+    </div>
+
+    <h2 id="s2">2. 轴① 输入真相：你以为测长音频，其实在测切句器</h2>
+    <p>把日常评测请求的实际分布拉出来时，第一个反常识结论就拍在脸上：<strong>sglang-omni 真正喂给下游 TTS 引擎的文本，比大家以为的小 1–2 个数量级。</strong></p>
+    <ul>
+      <li><strong>WS 流式入口先把长文本切没了</strong>：在 <code>sglang_omni/serve/speech_ws.py</code> 中，WebSocket 允许缓存高达 <code>256 KiB</code> 字符（单条消息上限 <code>128 KiB</code>），但入口会按中英文句号/标点（<code>SENTENCE_BOUNDARIES = ".!?。！？"</code>）切碎，每切出一句就调用一次 <code>generate_sentence()</code>。模型本体从未见过真正的长文章。</li>
+      <li><strong>日常数据集集中在十几 token</strong>：SeedTTS 文本中位数仅 <strong>13–16 token / 23–64 字符</strong>；参考音频均值 <strong>4.69 s</strong>（max 8.81 s）。CI 里唯一让模型吃千字符的 <code>long_prefill_decode</code>（最长 1,991 字符）也只做功能“不崩”测试。</li>
+      <li><strong>多模态的“三套坐标系”</strong>：同一 OpenAI 兼容接口下，Video-MME 平均 prompt 达 <code>13,769 tokens</code>、Video-AMME ci-50 达 <code>21,684 tokens</code>，但其中真正文本只占 <strong>0.2%–0.3%</strong>，剩下 99.7% 都是视频/音频参数（如 <code>--video-fps 2 --video-max-frames 128</code>）填进来的占位符。</li>
+    </ul>
+
+    <div class="callout insight">
+      <strong>第一根轴引出的因果链</strong>
+      “短句切分 → 单请求喂不饱 GPU（SM 仅十几至二十几利用率） → 系统吞吐只能全靠 Stage 内部凑 Batch → 各 Stage 的 Batch 上限与等待窗口又彼此不对齐”——这就是为什么看似独立的 5 根轴最后会拧成同一条性能故事。
+    </div>
+
+    <h2 id="s3">3. 轴② 边界：<code>process</code> 只是一个字符串</h2>
+    <p>在 <code>sglang-omni</code> 里，黑箱边界严格对应编译出来的 <code>StageConfig</code> 图（全双工则对应 <code>session_nodes</code>），而不是代码里的 Python 类；Cache 也不作为独立节点存在。</p>
+    <p>最有意思的是进程划分：每个 <code>StageConfig</code> 只声明一个 <code>process="..."</code> 字符串。框架启动器按这个字符串做分组——同字符串的 Stage 跑在同一 OS 进程与 CUDA Context，共享一个 CPython GIL；改一个字符串，就自动拆成独立进程并切换到跨进程传输层。唯一的硬约束来自重型 SGLang Engine（需要独占进程级 TP 通信组），而 vocoder/code2wav 这类下游 Stage 完全可以在“合进 Talker”与“独立进程 + CUDA MPS”之间配置切换。</p>
+
+    <h2 id="s4">4. 轴③ &amp; ④ 过线真相：<code>1 B</code> vs <code>527 KiB</code> 与联合矩阵</h2>
+    <p>直接调用真实仓库的 <code>extract_tensors</code> + <code>pack_tensor_chunks</code> 测一遍（MiniCPM-o 4.5 权重配置，<code>hidden_size = 4096</code>，<code>bf16</code>），每条跳变真正穿过边界的字节数一目了然：</p>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>Edge (Source → Target)</th><th class="num">控制面 (ZMQ)</th><th class="num">数据面 (Payload)</th><th>真实过线内容</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>preprocessing → thinker</code></td><td class="num">620 B</td><td class="num">2,880 B</td><td><code>prompt_ids</code> + <code>{cache_key, _active}</code>（扇出不复制媒体大张量）</td></tr>
+          <tr><td><code>preprocessing → audio_encoder</code></td><td class="num">593 B</td><td class="num">1.5 MB</td><td>梅尔频谱特征</td></tr>
+          <tr><td><code>audio_encoder → thinker</code></td><td class="num">346 B</td><td class="num">12 MB</td><td><code>[1, 1500, 4096]</code> bf16 embedding，侧面汇入 <code>merge_for_thinker</code></td></tr>
+          <tr><td><code>thinker → talker</code></td><td class="num">907 B</td><td class="num">527,168 B</td><td><code>hidden_states_seq [64, 4096]</code></td></tr>
+          <tr><td><code>thinker → decode</code></td><td class="num">498 B</td><td class="num"><strong>1 B</strong></td><td><code>project_thinker_to_decode</code> 显式 <code>pop("extra_model_outputs")</code>，仅零填充占位</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>再看另一条路线——<strong>Fish Audio Drama 3</strong>（<code>sglang_omni/models/fishaudio_drama3/prompt.py</code>）：它不用 Thinker 传隐状态，而是用一张 <code>CPU int64 [rows, 11]</code> 联合矩阵统一表示文本与 10 个音频码本（<code>21.53 行/s</code>，<code>max_prompt_rows = 8192 ≈ 380 s</code>）；文本行第 0 列非零、其余 10 列为 0，音频帧则填满码本。而在流式输出边 <code>tts_engine --stream_to--&gt; vocoder</code> 上，它使用变步长窗口，且声明了 <code>can_accept_stream_before_payload=True</code>——流比主 payload 先到达下游：</p>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th class="num">窗口序号</th><th class="num">步长 (帧)</th><th class="num">累计帧</th><th class="num">对应音频</th><th class="num">本窗字节</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="num">1</td><td class="num">4</td><td class="num">4</td><td class="num">0.19 s</td><td class="num">320 B</td></tr>
+          <tr><td class="num">2</td><td class="num">10</td><td class="num">14</td><td class="num">0.65 s</td><td class="num">800 B</td></tr>
+          <tr><td class="num">3</td><td class="num">12</td><td class="num">26</td><td class="num">1.21 s</td><td class="num">960 B</td></tr>
+          <tr><td class="num">4</td><td class="num">32</td><td class="num">58</td><td class="num">2.69 s</td><td class="num">2.5 KB</td></tr>
+          <tr><td class="num">5+</td><td class="num">64</td><td class="num">…</td><td class="num">…</td><td class="num">5 KB</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="s5">5. 三轴合一：可配置的工程边界</h2>
+    <p>把黑箱拆透以后，就会明白为什么工程团队能用极小改动压榨出截然不同的吞吐形态：</p>
+    <ul>
+      <li><code>process</code> 字符串决定同跳是 <strong>0 字节只读指针</strong>还是<strong>跨进程 515 KiB 数据面</strong>；</li>
+      <li><code>project_payload</code> 投影函数把文本分支修剪到 <strong>1 字节</strong>、避免无谓序列化大张量；</li>
+      <li>而<strong>物理传输协议甚至不由拓扑决定，而是由张量的 <code>.device</code> 自动推导</strong>——把某条全双工感知边的输出加上 <code>.to("cpu")</code>，立刻把 GPU CUDA IPC 悄悄变成 Shared Memory，从而彻底抹掉 Receiver 释放句柄时的 GIL 阻塞尖刺（详见下一篇）。</li>
+    </ul>
+
+    <div class="post-nav">
+      <a class="post-nav-card" href="../index.html#writing"><span class="post-nav-lbl">← 目录</span><span class="post-nav-title">返回 Blog Papers 首页</span></a>
+      <a class="post-nav-card" href="mps-gil-isolation-3204.html"><span class="post-nav-lbl">下一篇 →</span><span class="post-nav-title">CPython GIL 饥饿、CUDA MPS 与 #3204 因果复盘</span></a>
+    </div>
+  </main>
+</div>
+<script src="../js/article.js"></script>
+</body>
+</html>

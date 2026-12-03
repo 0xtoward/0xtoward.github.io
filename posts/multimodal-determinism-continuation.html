@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light" data-lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Beyond Token-Level Determinism in Multimodal Serving — Qun Lou</title>
+  <meta name="description" content="Why a deterministic LLM backbone does not make a speech or video pipeline deterministic: summation order, discrete vs. continuous stages, four leak points, measured batch invariance, and continuation state closure.">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="A deterministic LLM is not a deterministic multimodal pipeline">
+  <meta property="og:description" content="Where batch-dependent floating-point drift leaks into speech and video serving, and what it takes to close it — every stage, then the state.">
+  <meta property="og:url" content="https://0xtoward.github.io/posts/multimodal-determinism-continuation.html">
+  <meta property="og:image" content="https://0xtoward.github.io/assets/figures/multimodal-determinism-abstract.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="A deterministic LLM is not a deterministic multimodal pipeline">
+  <meta name="twitter:description" content="Where batch-dependent floating-point drift leaks into speech and video serving, and what it takes to close it.">
+  <meta name="twitter:image" content="https://0xtoward.github.io/assets/figures/multimodal-determinism-abstract.png">
+  <link rel="stylesheet" href="../css/style.css">
+  <link rel="stylesheet" href="../css/article.css">
+  <script>
+    (function () {
+      var d = document.documentElement, s = null;
+      d.setAttribute("data-theme", localStorage.getItem("ql_theme") || "light");
+      try { s = localStorage.getItem("ql_lang"); } catch (e) {}
+      var q = new URLSearchParams(location.search).get("lang");
+      var l = (q === "en" || q === "zh") ? q
+        : (s || ((navigator.language || "").toLowerCase().indexOf("zh") === 0 ? "zh" : "en"));
+      d.setAttribute("data-lang", l);
+      d.setAttribute("lang", l === "zh" ? "zh-CN" : "en");
+    })();
+  </script>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-inner">
+    <div class="nav-left">
+      <a href="../index.html" class="nav-logo">QL</a>
+      <span class="local-pill">Blog Paper #8 · Determinism</span>
+    </div>
+    <div class="nav-controls">
+      <a href="../index.html#writing" class="ctrl-btn"><span class="lang-en">← Back to Writing</span><span class="lang-zh">← 返回文章列表</span></a>
+      <button class="ctrl-btn" id="lang-toggle" title="EN / 中文"><span class="lang-en">中文</span><span class="lang-zh">EN</span></button>
+      <button class="ctrl-btn" id="theme-toggle" title="Toggle theme"><span class="icon-sun">Light</span><span class="icon-moon">Dark</span></button>
+    </div>
+  </div>
+</nav>
+
+<header class="article-hero">
+  <div class="hero-text">
+    <a class="crumb" href="../index.html#writing"><span class="lang-en">← Back to Technical Writing</span><span class="lang-zh">← 返回技术文章</span></a>
+    <h1 class="article-title">
+      <span class="lang-en">Beyond Token-Level Determinism: Batch Invariance, Acoustic State Closure &amp; Continuation in Multimodal Serving</span>
+      <span class="lang-zh">超越 token 级确定性：多模态推理服务中的 batch 不变性、声学状态闭包与续写</span>
+    </h1>
+    <div class="article-meta">
+      <span><span class="lang-en">Author:</span><span class="lang-zh">作者：</span> Qun Lou</span>
+      <span>2026-10-06 · <span class="lang-en">rev. 2026-12</span><span class="lang-zh">2026-12 修订</span></span>
+      <span class="lang-en">~12 min read</span><span class="lang-zh">约 12 分钟</span>
+      <span><span class="lang-en">Anchor PR:</span><span class="lang-zh">对应 PR：</span> <a href="https://github.com/sgl-project/sglang-omni/pull/1475" target="_blank" rel="noopener">sglang-omni#1475</a></span>
+    </div>
+
+    <div class="article-lead">
+      <div class="lang-en">
+        <strong>TL;DR.</strong> Text LLM serving has largely solved determinism under dynamic batching: fix the order of every floating-point reduction, and the discrete argmax at each token wipes away whatever noise is left. Speech and video pipelines break both assumptions. They chain several stages, most of them continuous, so drift is never wiped away — it is carried, amplified and integrated all the way to the waveform. A deterministic LLM backbone closes one leak out of four. Reproducible multimodal output requires closing every stage; reproducible <em>continuation</em> after a pause, preemption or eviction additionally requires capturing every piece of state the future depends on.
+      </div>
+      <div class="lang-zh">
+        <strong>一句话版本。</strong>文本 LLM 推理服务在动态 batching 下的确定性已基本解决：固定每一次浮点归约的顺序，剩下的微小噪声会在每个 token 的离散 argmax 处被抹平。语音和视频流水线同时打破了这两个前提——它串联多个阶段，而且大多是连续值计算，漂移不会被抹平，而是一路被携带、放大、积分到最终波形。把 LLM 主干做成确定性，只堵住了四个漏点中的一个。要让多模态输出可复现，必须逐阶段闭合；要让暂停、抢占、驱逐之后的<em>续写</em>也可复现，还必须把未来输出所依赖的全部状态一并保存。
+      </div>
+    </div>
+  </div>
+
+  <figure class="figure-box abstract">
+    <a href="../assets/figures/multimodal-determinism-abstract.png" target="_blank" rel="noopener" title="Open full-size image">
+    <svg class="fig" id="graphical-abstract" viewBox="0 0 1200 675" role="img" aria-label="Graphical abstract. A floating-point sum depends on its order and kernels choose the order from the batch shape, so the same request yields different last bits in different batches. A text LLM absorbs this drift at each argmax, but a speech or video pipeline carries it through preprocessing, an autoregressive codec model, a flow or diffusion decoder and a vocoder into the waveform. Guarantees form a ladder: replay determinism, batch invariance in every stage, and continuation closure, which requires saving the KV cache, RNG cursors, solver state, vocoder history, emitted frames and eviction order.">
+      <defs>
+        <marker id="ga-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+      </defs>
+      <rect class="bg" width="1200" height="675"/>
+      <text x="40" y="64" font-size="31" class="b ts">A deterministic LLM is not a deterministic multimodal pipeline</text>
+      <text x="40" y="98" font-size="19" class="tm">Where batch-dependent float drift leaks in, and what it takes to close it</text>
+
+      <!-- Panel 1: root cause -->
+      <rect class="panel" x="40" y="120" width="340" height="490" rx="12"/>
+      <circle class="f-h" cx="68" cy="158" r="15"/>
+      <text x="68" y="164" font-size="17" text-anchor="middle" class="b tbg">1</text>
+      <text x="94" y="166" font-size="23" class="b ts">Root cause</text>
+      <text x="64" y="210" font-size="17" class="tm">Same request, two batches:</text>
+      <text x="64" y="250" font-size="17" class="ts">batch of 1</text>
+      <rect class="f-h" x="186" y="232" width="24" height="24" rx="4"/>
+      <text x="64" y="290" font-size="17" class="ts">batch of 32</text>
+      <rect class="f-h" x="186" y="272" width="24" height="24" rx="4"/>
+      <rect class="f-mute" x="214" y="272" width="24" height="24" rx="4"/>
+      <rect class="f-mute" x="242" y="272" width="24" height="24" rx="4"/>
+      <rect class="f-mute" x="270" y="272" width="24" height="24" rx="4"/>
+      <rect class="f-mute" x="298" y="272" width="24" height="24" rx="4"/>
+      <rect class="f-mute" x="326" y="272" width="24" height="24" rx="4"/>
+      <text x="356" y="290" font-size="17" class="tm">…</text>
+      <text x="210" y="338" font-size="16" text-anchor="middle" class="tm">the kernel picks the summation</text>
+      <text x="210" y="359" font-size="16" text-anchor="middle" class="tm">order from the batch shape</text>
+      <text x="64" y="404" font-size="16" class="tm">alone</text>
+      <text x="140" y="404" font-size="19" class="mono ts">((a+b)+c)+d → y</text>
+      <text x="64" y="438" font-size="16" class="tm">batched</text>
+      <text x="140" y="438" font-size="19" class="mono ts">(a+b)+(c+d) → y'</text>
+      <text x="210" y="494" font-size="38" text-anchor="middle" class="b tr">y ≠ y′</text>
+      <text x="210" y="522" font-size="16" text-anchor="middle" class="tm">differ in the last bits</text>
+      <line class="grid" x1="64" y1="545" x2="356" y2="545"/>
+      <text x="210" y="572" font-size="16" text-anchor="middle" class="ts">Float addition is not associative.</text>
+      <text x="210" y="595" font-size="16" text-anchor="middle" class="tm">Deterministic flags don't fix this.</text>
+
+      <path class="ln" d="M386,355 L394,365 L386,375"/>
+
+      <!-- Panel 2: where drift leaks in -->
+      <rect class="panel" x="400" y="120" width="400" height="490" rx="12"/>
+      <circle class="f-h" cx="428" cy="158" r="15"/>
+      <text x="428" y="164" font-size="17" text-anchor="middle" class="b tbg">2</text>
+      <text x="454" y="166" font-size="23" class="b ts">Where drift leaks in</text>
+      <text x="424" y="204" font-size="16" class="tm">Text LLM: one stage; argmax absorbs it.</text>
+      <text x="424" y="226" font-size="16" class="tm">Speech / video: four stages carry it.</text>
+
+      <rect class="box" x="424" y="242" width="352" height="64" rx="8"/>
+      <circle class="f-r" cx="424" cy="274" r="7"/>
+      <text x="446" y="268" font-size="18" class="b ts">Media preprocessing</text>
+      <text x="446" y="292" font-size="16" class="tm">order follows worker concurrency</text>
+      <line class="ln" x1="600" y1="307" x2="600" y2="320" marker-end="url(#ga-arr)"/>
+
+      <rect class="box" x="424" y="322" width="352" height="64" rx="8"/>
+      <circle class="f-r" cx="424" cy="354" r="7"/>
+      <text x="446" y="348" font-size="18" class="b ts">Autoregressive codec LM</text>
+      <text x="446" y="372" font-size="16" class="tm">a flipped token reroutes the rest</text>
+      <line class="ln" x1="600" y1="387" x2="600" y2="400" marker-end="url(#ga-arr)"/>
+
+      <rect class="box" x="424" y="402" width="352" height="64" rx="8"/>
+      <circle class="f-r" cx="424" cy="434" r="7"/>
+      <text x="446" y="428" font-size="18" class="b ts">Flow / diffusion decoder</text>
+      <text x="446" y="452" font-size="16" class="tm">no snap-back; drift compounds</text>
+      <line class="ln" x1="600" y1="467" x2="600" y2="480" marker-end="url(#ga-arr)"/>
+
+      <rect class="box" x="424" y="482" width="352" height="64" rx="8"/>
+      <circle class="f-r" cx="424" cy="514" r="7"/>
+      <text x="446" y="508" font-size="18" class="b ts">Streaming vocoder</text>
+      <text x="446" y="532" font-size="16" class="tm">kernels chosen per batch shape</text>
+      <line class="ln" x1="518" y1="547" x2="518" y2="560" marker-end="url(#ga-arr)"/>
+
+      <path class="ln-h" d="M446,582 q12,-14 24,0 t24,0 t24,0 t24,0 t24,0 t24,0"/>
+      <path class="ln-r dash" d="M446,582 q12,-18 24,1 t24,-1 t24,1 t24,-1 t24,1 t24,-1"/>
+      <text x="606" y="580" font-size="15" class="ts">waveform out:</text>
+      <text x="606" y="600" font-size="15" class="tr">every bit counts</text>
+
+      <path class="ln" d="M806,355 L814,365 L806,375"/>
+
+      <!-- Panel 3: what to guarantee -->
+      <rect class="panel" x="820" y="120" width="340" height="490" rx="12"/>
+      <circle class="f-h" cx="848" cy="158" r="15"/>
+      <text x="848" y="164" font-size="17" text-anchor="middle" class="b tbg">3</text>
+      <text x="874" y="166" font-size="23" class="b ts">What to guarantee</text>
+      <line class="ln" x1="840" y1="592" x2="840" y2="196" marker-end="url(#ga-arr)"/>
+      <text transform="translate(833,394) rotate(-90)" font-size="14" text-anchor="middle" class="tm">stronger</text>
+
+      <rect class="box-e" x="852" y="188" width="296" height="184" rx="10"/>
+      <text x="866" y="216" font-size="18" class="b ts">3 · Continuation-closed</text>
+      <text x="866" y="240" font-size="15" class="tm">resume anywhere → same bits</text>
+      <rect class="box" x="864" y="254" width="134" height="28" rx="14"/><text x="931" y="273" font-size="14" text-anchor="middle" class="ts">KV cache</text>
+      <rect class="box" x="1006" y="254" width="134" height="28" rx="14"/><text x="1073" y="273" font-size="14" text-anchor="middle" class="ts">RNG cursors</text>
+      <rect class="box" x="864" y="288" width="134" height="28" rx="14"/><text x="931" y="307" font-size="14" text-anchor="middle" class="ts">solver state</text>
+      <rect class="box" x="1006" y="288" width="134" height="28" rx="14"/><text x="1073" y="307" font-size="14" text-anchor="middle" class="ts">vocoder history</text>
+      <rect class="box" x="864" y="322" width="134" height="28" rx="14"/><text x="931" y="341" font-size="14" text-anchor="middle" class="ts">emitted frames</text>
+      <rect class="box" x="1006" y="322" width="134" height="28" rx="14"/><text x="1073" y="341" font-size="14" text-anchor="middle" class="ts">eviction order</text>
+
+      <rect class="box-h" x="852" y="388" width="296" height="96" rx="10"/>
+      <text x="866" y="418" font-size="18" class="b ts">2 · Batch-invariant</text>
+      <text x="866" y="442" font-size="15" class="tm">any batch → same bits</text>
+      <text x="866" y="466" font-size="15" class="ts">in every stage, not just the LLM</text>
+
+      <rect class="box" x="852" y="500" width="296" height="96" rx="10"/>
+      <text x="866" y="530" font-size="18" class="b ts">1 · Replay-deterministic</text>
+      <text x="866" y="554" font-size="15" class="tm">same batch → same bits</text>
+      <text x="866" y="578" font-size="15" class="ts">what deterministic flags give</text>
+
+      <text x="600" y="652" font-size="24" text-anchor="middle" class="b th">Close every stage, then close the state.</text>
+      <text x="1160" y="654" font-size="15" text-anchor="end" class="tm">0xtoward.github.io</text>
+    </svg>
+    </a>
+    <figcaption class="figure-cap">
+      <span class="lang-en"><strong>Graphical abstract.</strong> (1) A floating-point sum depends on its order, and kernels pick the order from the batch shape. (2) A text LLM absorbs the resulting drift at every argmax; a speech or video pipeline carries it through four stages into the waveform. (3) Useful guarantees form a ladder: replay determinism, batch invariance in every stage, and continuation closure. Click to open the full-size image.</span>
+      <span class="lang-zh"><strong>图形摘要。</strong>(1) 浮点求和依赖顺序，而 kernel 按 batch 形状选择顺序。(2) 文本 LLM 在每次 argmax 处吸收这种漂移；语音/视频流水线则把它带过四个阶段，直达波形。(3) 有意义的保证是一架梯子：重放确定性 → 每个阶段的 batch 不变性 → 续写闭包。点击可打开大图。</span>
+    </figcaption>
+  </figure>
+</header>
+
+<div class="article-shell">
+  <aside class="toc-sidebar">
+    <div class="toc-heading"><span class="lang-en">Contents</span><span class="lang-zh">目录</span></div>
+    <div class="toc-list">
+      <a href="#s1"><span class="lang-en">1. The root cause: a float sum has no single answer</span><span class="lang-zh">1. 根因：浮点求和没有唯一答案</span></a>
+      <a href="#s2"><span class="lang-en">2. Absorb, amplify, accumulate</span><span class="lang-zh">2. 吸收、放大、累积</span></a>
+      <a href="#s3"><span class="lang-en">3. Four places batch shape leaks in</span><span class="lang-zh">3. batch 形状渗入的四个位置</span></a>
+      <a href="#s4"><span class="lang-en">4. Case study: byte-exact TTS</span><span class="lang-zh">4. 案例：逐字节一致的 TTS</span></a>
+      <a href="#s5"><span class="lang-en">5. Measured: a flag is not invariance</span><span class="lang-zh">5. 实测：开关不等于不变性</span></a>
+      <a href="#s6"><span class="lang-en">6. Existing approaches and their blind spot</span><span class="lang-zh">6. 现有方案与共同盲区</span></a>
+      <a href="#s7"><span class="lang-en">7. From one pass to a continuation</span><span class="lang-zh">7. 从一次前向到续写</span></a>
+      <a href="#s8"><span class="lang-en">8. What “deterministic” should promise</span><span class="lang-zh">8. “确定性”应承诺什么</span></a>
+    </div>
+  </aside>
+
+  <main class="article-main">
+
+    <!-- ============================== 1 ============================== -->
+    <h2 id="s1"><span class="lang-en">1. The root cause: a floating-point sum has no single answer</span><span class="lang-zh">1. 根因：浮点求和没有唯一答案</span></h2>
+    <div class="lang-en">
+      <p>Real-number addition is associative; floating-point addition is not. Every addition rounds to the nearest representable value, so the result depends on the order in which the terms are combined. A tiny bfloat16 example — 8 significant bits, so near 256 the representable numbers are 2 apart:</p>
+<pre><code>(256 + 1) + 1  =  256    # each lone +1 is rounded away
+256 + (1 + 1)  =  258    # the two 1s survive together</code></pre>
+      <p>Accumulating in fp32 does not remove the effect; it only pushes it to a later bit. And every reduction in a model commits to <em>some</em> order of additions: the dot products inside a matrix multiply, the softmax normaliser in attention, the mean and variance in a norm layer, the sum inside a convolution.</p>
+      <p>On a GPU that order is not chosen by the math. It is chosen by the kernel: how the reduction dimension is tiled, whether it is split across thread blocks and merged afterwards (“split-K”), and which kernel a library heuristic picks at all are functions of the tensor shape. In a serving engine the batch size is part of that shape, and dynamic batching changes it every step. So <strong>the bits of your request depend on how many other requests happened to share the GPU with it.</strong></p>
+      <p>This separates two properties that are easy to conflate:</p>
+      <ul>
+        <li><strong>Replay determinism</strong> — same inputs, same batch composition, same bits. Framework switches such as PyTorch's deterministic-algorithms mode target this: they forbid run-to-run races such as unordered atomic adds.</li>
+        <li><strong>Batch invariance</strong> — a request's output does not depend on what else is in the batch. This is what a serving engine actually needs, and no global switch provides it: it requires every kernel to use the same reduction order at every shape.</li>
+      </ul>
+      <p>Text serving closed this gap with three tools: batch-invariant kernels (one reduction order regardless of batch size), fixed-shape execution, and verification against a canonical shape. The rest of this post is about why those are not enough once the output is sound or video.</p>
+    </div>
+    <div class="lang-zh">
+      <p>实数加法满足结合律，浮点加法不满足。每做一次加法都要舍入到最近的可表示值，所以结果取决于加的顺序。一个很小的 bfloat16 例子——只有 8 位有效位，256 附近相邻的可表示值相差 2：</p>
+<pre><code>(256 + 1) + 1  =  256    # 单独的 +1 每次都被舍入掉
+256 + (1 + 1)  =  258    # 两个 1 先合在一起就保留下来</code></pre>
+      <p>用 fp32 累加并不能消除这个效应，只是把它推到更低的位上。而模型里的每一次归约都必须选定<em>某个</em>加法顺序：矩阵乘里的点积、attention 里 softmax 的归一化分母、norm 层的均值与方差、卷积里的求和。</p>
+      <p>在 GPU 上，这个顺序不由数学决定，而由 kernel 决定：归约维度怎么切 tile、要不要拆给多个 thread block 各算一段再合并（split-K）、库的启发式到底选哪个 kernel，都是张量形状的函数。在推理服务里，batch size 就是形状的一部分，而动态 batching 每一步都在改变它。于是，<strong>你这条请求的比特，取决于恰好有多少别的请求和它同在一张 GPU 上。</strong></p>
+      <p>这里有两个很容易混淆的性质：</p>
+      <ul>
+        <li><strong>重放确定性（replay determinism）</strong>——同样的输入、同样的 batch 组成，得到同样的比特。PyTorch 的 deterministic-algorithms 这类框架开关针对的就是它：禁止无序 atomic add 这类每次运行都可能不同的竞争。</li>
+        <li><strong>batch 不变性（batch invariance）</strong>——一条请求的输出与 batch 里还有谁无关。推理服务真正需要的是这个，而任何全局开关都给不了：它要求每个 kernel 在每种形状下都使用同一个归约顺序。</li>
+      </ul>
+      <p>文本推理服务用三类手段补上了这个缺口：batch 不变 kernel（无论 batch 多大都用同一种归约顺序）、固定形状执行、以及对照规范形状做校验。本文剩下的部分讨论：为什么输出一旦变成声音或视频，这些就不够了。</p>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 350" role="img" aria-label="Figure 1: the same four terms summed in two orders. In bfloat16, (256+1)+1 equals 256 while 256+(1+1) equals 258. A small batch may sum the reduction in one pass, a large batch may split it into tiles and merge partial sums, so the two results differ in the last bits.">
+        <text x="24" y="34" font-size="15" class="b ts">Floating-point addition is not associative</text>
+        <text x="24" y="68" font-size="17" class="mono ts">(256 + 1) + 1 = 256</text>
+        <text x="240" y="68" font-size="15" class="tm">but</text>
+        <text x="286" y="68" font-size="17" class="mono ts">256 + (1 + 1) = 258</text>
+        <text x="24" y="94" font-size="12.5" class="tm">bfloat16 keeps 8 significant bits: near 256 the representable values are 2 apart, so a lone +1 rounds away.</text>
+        <line class="grid" x1="24" y1="112" x2="756" y2="112"/>
+
+        <text x="24" y="140" font-size="13.5" class="b ts">Small batch → one pass</text>
+        <rect class="tile" x="30" y="152" width="262" height="166" rx="8"/>
+        <line class="ln" x1="90" y1="246" x2="60" y2="276"/>
+        <line class="ln" x1="90" y1="246" x2="120" y2="276"/>
+        <line class="ln" x1="140" y1="206" x2="90" y2="246"/>
+        <line class="ln" x1="140" y1="206" x2="185" y2="276"/>
+        <line class="ln" x1="195" y1="166" x2="140" y2="206"/>
+        <line class="ln" x1="195" y1="166" x2="250" y2="276"/>
+        <circle class="box" cx="90" cy="246" r="13"/><text x="90" y="251" font-size="15" text-anchor="middle" class="ts">+</text>
+        <circle class="box" cx="140" cy="206" r="13"/><text x="140" y="211" font-size="15" text-anchor="middle" class="ts">+</text>
+        <circle class="box" cx="195" cy="166" r="13"/><circle class="box-h" cx="195" cy="166" r="13"/><text x="195" y="171" font-size="15" text-anchor="middle" class="ts">+</text>
+        <text x="216" y="172" font-size="16" class="b ts">= y</text>
+        <rect class="box" x="40" y="276" width="40" height="26" rx="5"/><text x="60" y="294" font-size="14" text-anchor="middle" class="mono ts">a</text>
+        <rect class="box" x="100" y="276" width="40" height="26" rx="5"/><text x="120" y="294" font-size="14" text-anchor="middle" class="mono ts">b</text>
+        <rect class="box" x="165" y="276" width="40" height="26" rx="5"/><text x="185" y="294" font-size="14" text-anchor="middle" class="mono ts">c</text>
+        <rect class="box" x="230" y="276" width="40" height="26" rx="5"/><text x="250" y="294" font-size="14" text-anchor="middle" class="mono ts">d</text>
+        <text x="161" y="336" font-size="12" text-anchor="middle" class="tm">one tile, one running sum</text>
+
+        <text x="375" y="218" font-size="40" text-anchor="middle" class="b tr">≠</text>
+        <text x="375" y="244" font-size="12.5" text-anchor="middle" class="tm">last bits differ</text>
+
+        <text x="440" y="140" font-size="13.5" class="b ts">Large batch → split into tiles, then merge</text>
+        <rect class="tile" x="460" y="212" width="120" height="106" rx="8"/>
+        <rect class="tile" x="600" y="212" width="120" height="106" rx="8"/>
+        <line class="ln" x1="520" y1="236" x2="490" y2="276"/>
+        <line class="ln" x1="520" y1="236" x2="550" y2="276"/>
+        <line class="ln" x1="660" y1="236" x2="630" y2="276"/>
+        <line class="ln" x1="660" y1="236" x2="690" y2="276"/>
+        <line class="ln" x1="590" y1="176" x2="520" y2="236"/>
+        <line class="ln" x1="590" y1="176" x2="660" y2="236"/>
+        <circle class="box" cx="520" cy="236" r="13"/><text x="520" y="241" font-size="15" text-anchor="middle" class="ts">+</text>
+        <circle class="box" cx="660" cy="236" r="13"/><text x="660" y="241" font-size="15" text-anchor="middle" class="ts">+</text>
+        <circle class="box" cx="590" cy="176" r="13"/><circle class="box-h" cx="590" cy="176" r="13"/><text x="590" y="181" font-size="15" text-anchor="middle" class="ts">+</text>
+        <text x="570" y="181" font-size="12" text-anchor="end" class="tm">merge</text>
+        <text x="611" y="182" font-size="16" class="b ts">= y′</text>
+        <rect class="box" x="470" y="276" width="40" height="26" rx="5"/><text x="490" y="294" font-size="14" text-anchor="middle" class="mono ts">a</text>
+        <rect class="box" x="530" y="276" width="40" height="26" rx="5"/><text x="550" y="294" font-size="14" text-anchor="middle" class="mono ts">b</text>
+        <rect class="box" x="610" y="276" width="40" height="26" rx="5"/><text x="630" y="294" font-size="14" text-anchor="middle" class="mono ts">c</text>
+        <rect class="box" x="670" y="276" width="40" height="26" rx="5"/><text x="690" y="294" font-size="14" text-anchor="middle" class="mono ts">d</text>
+        <text x="520" y="336" font-size="12" text-anchor="middle" class="tm">tile 1: partial sum</text>
+        <text x="660" y="336" font-size="12" text-anchor="middle" class="tm">tile 2: partial sum</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 1 · Rounding makes the order of additions observable.</strong> At a small batch size a kernel may sum the reduction dimension in one pass; at a large one it may split it across tiles and merge partial sums. Same math, different rounding — and the batch size decides which one your request gets.</span>
+        <span class="lang-zh"><strong>图 1 · 舍入让加法顺序变得可观测。</strong>小 batch 时 kernel 可能一遍扫完归约维度；大 batch 时可能拆成多个 tile 再合并部分和。数学相同，舍入不同——而 batch size 决定了你的请求拿到哪一种。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 2 ============================== -->
+    <h2 id="s2"><span class="lang-en">2. Absorb, amplify, accumulate: why text hides drift and media cannot</span><span class="lang-zh">2. 吸收、放大、累积：为什么文本藏得住漂移，多模态藏不住</span></h2>
+    <div class="lang-en">
+      <p>Batch-dependent rounding produces drift in the last few bits. Whether that matters depends entirely on what happens to it downstream. Three behaviours are worth separating:</p>
+      <ul>
+        <li><strong>Absorb.</strong> A text LLM ends every step at a discrete commit point: argmax or sampling over the vocabulary. A perturbation much smaller than the gap between the top two logits changes nothing, and the next step starts again from an exact token ID. The noise is reset at every token.</li>
+        <li><strong>Amplify.</strong> When that gap is small, the token can flip, and autoregression then conditions every later step on a different history. The result is not a slightly different output but a different output. Speech codec language models are especially exposed: they emit several codebook tokens per audio frame across long sequences — many more chances to land near a tie.</li>
+        <li><strong>Accumulate.</strong> Continuous stages — flow-matching or diffusion decoders, neural vocoders — have no commit point at all. Each solver step feeds its output into the next, so drift that appears at step one is carried forward and integrated; whether it grows is governed by the dynamics of the solver, not by a margin. And the final product is a waveform: every differing bit <em>is</em> the output.</li>
+      </ul>
+      <p>In a small probe of a transformer-based ODE solver, the share of latent values that differ from the batch-of-one reference rose with every denoising step, and turning on the framework's deterministic mode made no difference (Figure 2c).</p>
+    </div>
+    <div class="lang-zh">
+      <p>依赖 batch 的舍入只会在最后几位产生漂移。它要不要紧，完全取决于下游怎么处理它。值得区分三种行为：</p>
+      <ul>
+        <li><strong>吸收。</strong>文本 LLM 的每一步都终止于一个离散提交点：在词表上做 argmax 或采样。远小于 top-1 与 top-2 logit 差距（margin）的扰动什么也改变不了，下一步又从一个精确的 token ID 重新出发。噪声在每个 token 处被清零。</li>
+        <li><strong>放大。</strong>当 margin 很小时，token 可能翻转，而自回归会让之后的每一步都以一段不同的历史为条件。结果不是“略有不同”，而是“完全不同”。语音 codec 语言模型尤其容易中招：它每个音频帧要输出多个 codebook token，序列又长——踩到近似平局的机会多得多。</li>
+        <li><strong>累积。</strong>连续值阶段——flow matching / diffusion 解码器、神经 vocoder——根本没有提交点。每一步求解器的输出就是下一步的输入，第一步出现的漂移会被一路携带、积分下去；它会不会增长取决于求解器的动力学，而不是某个 margin。而且最终产物是波形：每一个不同的比特<em>本身</em>就是输出。</li>
+      </ul>
+      <p>在一个基于 transformer 的 ODE 求解器小实验里，与 batch=1 参考结果不一致的潜变量比例随去噪步数逐步上升；打开框架的 deterministic 模式毫无帮助（图 2c）。</p>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 302" role="img" aria-label="Figure 2: three fates of a last-bit difference. (a) In text, drift much smaller than the logit margin leaves the argmax unchanged. (b) In an autoregressive model, one flipped token near a tie changes every later token. (c) In continuous stages, the share of values differing from the batch-of-one run grows with each solver step, from a few percent at step 1 to about 30 percent at step 20.">
+        <defs>
+          <marker id="f2-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        </defs>
+        <!-- (a) absorb -->
+        <rect class="panel" x="12" y="12" width="244" height="278" rx="10"/>
+        <text x="28" y="38" font-size="15" class="b ts">a · Absorb</text>
+        <text x="28" y="57" font-size="12.5" class="tm">discrete commit point (text)</text>
+        <text x="51" y="100" font-size="11.5" text-anchor="middle" class="th">argmax</text>
+        <line class="ln-soft dash" x1="36" y1="110" x2="206" y2="110"/>
+        <line class="ln-soft dash" x1="36" y1="160" x2="206" y2="160"/>
+        <rect class="f-h" x="40" y="110" width="22" height="120" rx="3"/>
+        <rect class="f-mute" x="72" y="160" width="22" height="70" rx="3"/>
+        <rect class="f-mute" x="104" y="180" width="22" height="50" rx="3"/>
+        <rect class="f-mute" x="136" y="196" width="22" height="34" rx="3"/>
+        <rect class="f-mute" x="168" y="210" width="22" height="20" rx="3"/>
+        <rect class="f-drift" x="40" y="106" width="22" height="8"/>
+        <rect class="f-drift" x="72" y="156" width="22" height="8"/>
+        <rect class="f-drift" x="104" y="176" width="22" height="8"/>
+        <rect class="f-drift" x="136" y="192" width="22" height="8"/>
+        <rect class="f-drift" x="168" y="206" width="22" height="8"/>
+        <line class="grid" x1="34" y1="230" x2="210" y2="230"/>
+        <path class="ln" d="M200,110 L206,110 L206,160 L200,160"/>
+        <text x="211" y="139" font-size="12" class="tm">margin</text>
+        <text x="28" y="258" font-size="12.5" class="ts">drift ≪ margin → same token</text>
+        <text x="28" y="277" font-size="12" class="tm">the noise resets at every token</text>
+
+        <!-- (b) amplify -->
+        <rect class="panel" x="268" y="12" width="244" height="278" rx="10"/>
+        <text x="284" y="38" font-size="15" class="b ts">b · Amplify</text>
+        <text x="284" y="57" font-size="12.5" class="tm">autoregressive feedback</text>
+        <text x="284" y="94" font-size="12" class="tm">alone</text>
+        <rect class="box" x="284" y="102" width="28" height="26" rx="4"/>
+        <rect class="box" x="318" y="102" width="28" height="26" rx="4"/>
+        <rect class="box" x="352" y="102" width="28" height="26" rx="4"/>
+        <rect class="box" x="386" y="102" width="28" height="26" rx="4"/>
+        <rect class="box" x="420" y="102" width="28" height="26" rx="4"/>
+        <rect class="box" x="454" y="102" width="28" height="26" rx="4"/>
+        <text x="284" y="152" font-size="12" class="tm">batched</text>
+        <rect class="box" x="284" y="160" width="28" height="26" rx="4"/>
+        <rect class="box" x="318" y="160" width="28" height="26" rx="4"/>
+        <rect class="box-r" x="352" y="160" width="28" height="26" rx="4"/>
+        <rect class="box-a" x="386" y="160" width="28" height="26" rx="4"/>
+        <rect class="box-a" x="420" y="160" width="28" height="26" rx="4"/>
+        <rect class="box-a" x="454" y="160" width="28" height="26" rx="4"/>
+        <line class="ln" x1="366" y1="206" x2="366" y2="191" marker-end="url(#f2-arr)"/>
+        <text x="366" y="222" font-size="12" text-anchor="middle" class="tr">flip near a tie</text>
+        <path class="ln" d="M388,194 L388,199 L480,199 L480,194"/>
+        <text x="434" y="214" font-size="12" text-anchor="middle" class="ta">new history</text>
+        <text x="284" y="258" font-size="12.5" class="ts">one flip → a different sequence</text>
+        <text x="284" y="277" font-size="12" class="tm">more tokens → more chances to flip</text>
+
+        <!-- (c) accumulate -->
+        <rect class="panel" x="524" y="12" width="244" height="278" rx="10"/>
+        <text x="540" y="38" font-size="15" class="b ts">c · Accumulate</text>
+        <text x="540" y="57" font-size="12.5" class="tm">continuous stages, measured</text>
+        <text x="540" y="80" font-size="11.5" class="tm">% differing from batch-of-1 run</text>
+        <line class="grid" x1="566" y1="226" x2="748" y2="226"/>
+        <line class="grid" x1="566" y1="182.9" x2="748" y2="182.9"/>
+        <line class="grid" x1="566" y1="139.8" x2="748" y2="139.8"/>
+        <line class="grid" x1="566" y1="96.6" x2="748" y2="96.6"/>
+        <text x="560" y="230" font-size="11" text-anchor="end" class="tm">0</text>
+        <text x="560" y="187" font-size="11" text-anchor="end" class="tm">10</text>
+        <text x="560" y="144" font-size="11" text-anchor="end" class="tm">20</text>
+        <text x="560" y="101" font-size="11" text-anchor="end" class="tm">30</text>
+        <polyline class="ln-r" points="575.1,210.5 611.5,161.5 748,96.1"/>
+        <g><title>Solver step 1: 3.6% of latent values differ from the batch-of-1 run</title><circle class="f-r" cx="575.1" cy="210.5" r="4.5"/></g>
+        <g><title>Solver step 5: 15.0% of latent values differ</title><circle class="f-r" cx="611.5" cy="161.5" r="4.5"/></g>
+        <g><title>Solver step 20: 30.1% of latent values differ (same with the deterministic flag on)</title><circle class="f-r" cx="748" cy="96.1" r="4.5"/></g>
+        <text x="575" y="242" font-size="11" text-anchor="middle" class="tm">1</text>
+        <text x="611.5" y="242" font-size="11" text-anchor="middle" class="tm">5</text>
+        <text x="657" y="242" font-size="11" text-anchor="middle" class="tm">10</text>
+        <text x="702.5" y="242" font-size="11" text-anchor="middle" class="tm">15</text>
+        <text x="748" y="242" font-size="11" text-anchor="middle" class="tm">20</text>
+        <text x="657" y="258" font-size="11.5" text-anchor="middle" class="tm">solver step</text>
+        <text x="540" y="279" font-size="12.5" class="ts">nothing resets the drift</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 2 · Three fates of a last-bit difference.</strong> (a) A discrete commit point erases it. (b) If it flips a near-tie token, autoregression turns it into a different sequence. (c) In continuous stages it compounds: in a small transformer ODE-solver probe, the share of latent values that differ from the batch-of-one run grows with every step, and the deterministic flag leaves the curve unchanged.</span>
+        <span class="lang-zh"><strong>图 2 · 末位差异的三种命运。</strong>(a) 离散提交点把它抹掉。(b) 若它让一个近似平局的 token 翻转，自回归会把它变成一条不同的序列。(c) 在连续阶段里它会累积：在一个小型 transformer ODE 求解器探针中，与 batch=1 结果不同的潜变量比例逐步上升，打开 deterministic 开关曲线不变。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 3 ============================== -->
+    <h2 id="s3"><span class="lang-en">3. Four places where batch shape leaks into a speech pipeline</span><span class="lang-zh">3. batch 形状渗入语音流水线的四个位置</span></h2>
+    <div class="lang-en">
+      <p>A typical speech-generation request crosses four stages. Each has its own way of letting batch shape or concurrency into the numbers:</p>
+      <ol>
+        <li><strong>Media preprocessing</strong> — resampling, spectrogram features and speaker embeddings for the reference audio. These often run in a worker pool; under load, feature extraction is batched or interleaved differently, and the floating-point order changes with it.</li>
+        <li><strong>Autoregressive codec LM</strong> — the stage that looks most like a text LLM. It needs batch-invariant kernels in every layer, <em>including</em> any model-specific fast path (a separately compiled graph, a fused custom op) that can quietly bypass the engine's invariant kernels.</li>
+        <li><strong>Flow / diffusion decoder</strong> — the same kernel requirement, plus a per-request noise stream, and no discrete output that a verifier could compare.</li>
+        <li><strong>Streaming vocoder</strong> — convolution and upsampling kernels are selected per input shape, and streaming adds more shape variety: chunk lengths, padding, captured-graph size buckets.</li>
+      </ol>
+      <p>Determinism is a weakest-link property: the output is only as reproducible as the least closed stage. Making the language-model backbone batch-invariant closes one of these four.</p>
+    </div>
+    <div class="lang-zh">
+      <p>一条典型的语音生成请求要穿过四个阶段，每个阶段都有自己让 batch 形状或并发渗进数值的方式：</p>
+      <ol>
+        <li><strong>媒体预处理</strong>——参考音频的重采样、频谱特征、说话人 embedding。它们常在 worker 池里跑；负载一高，特征提取的分批与交错方式就变了，浮点顺序也随之改变。</li>
+        <li><strong>自回归 codec 语言模型</strong>——最像文本 LLM 的一段。它需要每一层都用 batch 不变 kernel，<em>包括</em>模型自带的任何快速路径（单独编译的图、融合的自定义算子）——它们可能悄悄绕过引擎的不变 kernel。</li>
+        <li><strong>Flow / diffusion 解码器</strong>——同样的 kernel 要求，外加逐请求的噪声流，而且没有可供校验器比对的离散输出。</li>
+        <li><strong>流式 vocoder</strong>——卷积与上采样 kernel 按输入形状选择，流式又带来更多形状变化：chunk 长度、padding、图捕获的尺寸分桶。</li>
+      </ol>
+      <p>确定性是“木桶短板”性质：输出的可复现程度取决于闭合得最差的那个阶段。把语言模型主干做成 batch 不变，只闭合了四个中的一个。</p>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 840 282" role="img" aria-label="Figure 3: a speech pipeline with four stages — media preprocessing, autoregressive codec LM, flow or diffusion decoder, streaming vocoder — and a hash probe on every boundary. For each stage the figure lists why it drifts and how it was closed; the flow stage is still open.">
+        <defs>
+          <marker id="f3-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        </defs>
+        <polygon class="f-h" points="96,16 102,22 96,28 90,22"/>
+        <text x="110" y="27" font-size="12" class="tm">hash every boundary, then compare one request run alone vs. inside a busy batch</text>
+
+        <text x="14" y="86" font-size="12" class="tm">request</text>
+        <line class="ln" x1="10" y1="97" x2="86" y2="97" marker-end="url(#f3-arr)"/>
+        <line class="ln" x1="246" y1="97" x2="268" y2="97" marker-end="url(#f3-arr)"/>
+        <line class="ln" x1="428" y1="97" x2="450" y2="97" marker-end="url(#f3-arr)"/>
+        <line class="ln" x1="610" y1="97" x2="632" y2="97" marker-end="url(#f3-arr)"/>
+        <line class="ln" x1="792" y1="97" x2="832" y2="97" marker-end="url(#f3-arr)"/>
+        <text x="796" y="86" font-size="12" class="tm">audio</text>
+        <polygon class="f-h" points="257,91 263,97 257,103 251,97"/>
+        <polygon class="f-h" points="439,91 445,97 439,103 433,97"/>
+        <polygon class="f-h" points="621,91 627,97 621,103 615,97"/>
+        <polygon class="f-h" points="810,91 816,97 810,103 804,97"/>
+
+        <rect class="box" x="90" y="60" width="156" height="74" rx="8"/>
+        <circle class="f-h" cx="106" cy="60" r="10"/><text x="106" y="64.5" font-size="11.5" text-anchor="middle" class="b tbg">1</text>
+        <text x="168" y="90" font-size="13.5" text-anchor="middle" class="b ts">Media</text>
+        <text x="168" y="107" font-size="13.5" text-anchor="middle" class="b ts">preprocessing</text>
+        <text x="168" y="126" font-size="11" text-anchor="middle" class="tm">→ features</text>
+
+        <rect class="box" x="272" y="60" width="156" height="74" rx="8"/>
+        <circle class="f-h" cx="288" cy="60" r="10"/><text x="288" y="64.5" font-size="11.5" text-anchor="middle" class="b tbg">2</text>
+        <text x="350" y="90" font-size="13.5" text-anchor="middle" class="b ts">Autoregressive</text>
+        <text x="350" y="107" font-size="13.5" text-anchor="middle" class="b ts">codec LM</text>
+        <text x="350" y="126" font-size="11" text-anchor="middle" class="tm">→ discrete tokens</text>
+
+        <rect class="box-a" x="454" y="60" width="156" height="74" rx="8"/>
+        <circle class="f-h" cx="470" cy="60" r="10"/><text x="470" y="64.5" font-size="11.5" text-anchor="middle" class="b tbg">3</text>
+        <text x="532" y="90" font-size="13.5" text-anchor="middle" class="b ts">Flow / diffusion</text>
+        <text x="532" y="107" font-size="13.5" text-anchor="middle" class="b ts">decoder</text>
+        <text x="532" y="126" font-size="11" text-anchor="middle" class="tm">→ continuous latents</text>
+
+        <rect class="box" x="636" y="60" width="156" height="74" rx="8"/>
+        <circle class="f-h" cx="652" cy="60" r="10"/><text x="652" y="64.5" font-size="11.5" text-anchor="middle" class="b tbg">4</text>
+        <text x="714" y="90" font-size="13.5" text-anchor="middle" class="b ts">Streaming</text>
+        <text x="714" y="107" font-size="13.5" text-anchor="middle" class="b ts">vocoder</text>
+        <text x="714" y="126" font-size="11" text-anchor="middle" class="tm">→ waveform samples</text>
+
+        <text x="96" y="160" font-size="11.5" class="b tr">drifts because</text>
+        <text x="96" y="176" font-size="11.5" class="ts">worker interleaving</text>
+        <text x="96" y="191" font-size="11.5" class="ts">changes the order of</text>
+        <text x="96" y="206" font-size="11.5" class="ts">float operations</text>
+        <text x="96" y="232" font-size="11.5" class="b te">closed by</text>
+        <text x="96" y="248" font-size="11.5" class="ts">preprocessing each</text>
+        <text x="96" y="263" font-size="11.5" class="ts">request in isolation</text>
+
+        <text x="278" y="160" font-size="11.5" class="b tr">drifts because</text>
+        <text x="278" y="176" font-size="11.5" class="ts">a model-private</text>
+        <text x="278" y="191" font-size="11.5" class="ts">compiled path skipped</text>
+        <text x="278" y="206" font-size="11.5" class="ts">the invariant kernels</text>
+        <text x="278" y="232" font-size="11.5" class="b te">closed by</text>
+        <text x="278" y="248" font-size="11.5" class="ts">invariant kernels</text>
+        <text x="278" y="263" font-size="11.5" class="ts">in every layer</text>
+
+        <text x="460" y="160" font-size="11.5" class="b tr">drifts because</text>
+        <text x="460" y="176" font-size="11.5" class="ts">no discrete commit;</text>
+        <text x="460" y="191" font-size="11.5" class="ts">per-step noise draws</text>
+        <text x="460" y="206" font-size="11.5" class="ts">and solver feedback</text>
+        <text x="460" y="232" font-size="11.5" class="b ta">still open</text>
+        <text x="460" y="248" font-size="11.5" class="ts">invariant kernels +</text>
+        <text x="460" y="263" font-size="11.5" class="ts">per-request RNG</text>
+
+        <text x="642" y="160" font-size="11.5" class="b tr">drifts because</text>
+        <text x="642" y="176" font-size="11.5" class="ts">kernel choice</text>
+        <text x="642" y="191" font-size="11.5" class="ts">follows the batch</text>
+        <text x="642" y="206" font-size="11.5" class="ts">shape</text>
+        <text x="642" y="232" font-size="11.5" class="b te">closed by</text>
+        <text x="642" y="248" font-size="11.5" class="ts">fixed-shape execution</text>
+        <text x="642" y="263" font-size="11.5" class="ts">(one request per call)</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 3 · Four leak points, and the bisection that finds them.</strong> Hash every stage boundary, compare a request run alone against the same request inside a busy batch, and descend into the first stage whose output differs. The case-study model has no flow stage; stage 3 remains open in general.</span>
+        <span class="lang-zh"><strong>图 3 · 四个漏点，以及找到它们的二分法。</strong>在每个阶段边界做哈希，比较同一请求单独运行与混在繁忙 batch 中运行的结果，并深入第一个输出不同的阶段。案例中的模型没有 flow 阶段；阶段 3 在一般情况下仍是开放问题。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 4 ============================== -->
+    <h2 id="s4"><span class="lang-en">4. Case study: byte-exact speech synthesis under dynamic batching</span><span class="lang-zh">4. 案例：动态 batching 下逐字节一致的语音合成</span></h2>
+    <div class="lang-en">
+      <p>In <a href="https://github.com/sgl-project/sglang-omni/pull/1475" target="_blank" rel="noopener">sglang-omni#1475</a> I made Qwen3-TTS byte-exact under dynamic batching. The useful part is less the individual fixes than the method that found them: <strong>differential bisection over stage boundaries</strong>.</p>
+      <ul>
+        <li>Run the same request — same text, reference audio and seed — alone, and again inside a busy, mixed batch.</li>
+        <li>Hash the tensors at every stage boundary. The first boundary whose hashes differ names the leaking stage.</li>
+        <li>Inside that stage, compare layer by layer to find the first diverging tensor.</li>
+        <li>To test a downstream stage in isolation, freeze its input: replay recorded upstream outputs, so any remaining difference must originate in that stage.</li>
+      </ul>
+      <p>Three leaks surfaced, one after another:</p>
+      <ol>
+        <li><strong>Codec LM.</strong> The first difference appeared in the very first decoder layer. The model carried its own compiled fast path, which still ran with the engine's deterministic mode on — and bypassed the engine's batch-invariant kernels. Fix: in deterministic mode, take the engine's invariant path.</li>
+        <li><strong>Vocoder.</strong> With identical codec tokens going in, the audio coming out still depended on batch size. Fix: run the vocoder at a fixed shape — one request per call, replayed from a captured graph — trading some throughput for exactness.</li>
+        <li><strong>Preprocessing.</strong> Even then, two fresh runs <em>at the same load</em> could differ. The cause was concurrent preprocessing of the reference audio. Fix: serialize it per request.</li>
+      </ol>
+      <p>With all three closed, every stage boundary hashed identically whether a request ran alone or inside large heterogeneous batches, and the final audio was byte-identical across hundreds of replayed requests.</p>
+      <div class="callout insight">
+        <strong>Leaks hide behind each other.</strong>
+        The first visible divergence is not necessarily the most upstream cause: a large drift masks a small one. The preprocessing leak only became observable after the two batch-dependent leaks were closed. Fix, re-measure, repeat — until every boundary agrees.
+      </div>
+    </div>
+    <div class="lang-zh">
+      <p>在 <a href="https://github.com/sgl-project/sglang-omni/pull/1475" target="_blank" rel="noopener">sglang-omni#1475</a> 里，我让 Qwen3-TTS 在动态 batching 下做到了逐字节一致。比单个修复更有价值的，是找到它们的方法：<strong>按阶段边界做差分二分</strong>。</p>
+      <ul>
+        <li>同一条请求（相同文本、参考音频和种子）单独跑一次，再放进一个繁忙的混合 batch 里跑一次。</li>
+        <li>在每个阶段边界对张量做哈希；第一个哈希不一致的边界，就指认了漏点所在的阶段。</li>
+        <li>进入该阶段后逐层比较，找到第一个出现分歧的张量。</li>
+        <li>想单独测试下游阶段时，冻结它的输入：回放录下的上游输出，这样剩下的任何差异都只能来自该阶段本身。</li>
+      </ul>
+      <p>三个漏点依次浮出水面：</p>
+      <ol>
+        <li><strong>Codec 语言模型。</strong>第一处差异出现在最开头的那一层 decoder。模型自带一条编译过的快速路径，即使打开引擎的确定性模式也照跑不误——并绕过了引擎的 batch 不变 kernel。修复：确定性模式下改走引擎的不变路径。</li>
+        <li><strong>Vocoder。</strong>输入的 codec token 已经完全相同，输出的音频仍然随 batch size 变化。修复：让 vocoder 以固定形状执行——每次调用只处理一条请求，并从捕获的图回放——用一部分吞吐换精确。</li>
+        <li><strong>预处理。</strong>即便如此，<em>同样负载下</em>的两次全新运行仍可能不同。原因是参考音频的并发预处理。修复：按请求串行化。</li>
+      </ol>
+      <p>三处都闭合之后，无论请求是单独运行还是混在大的异构 batch 里，每个阶段边界的哈希都完全一致，最终音频在数百条回放请求上逐字节相同。</p>
+      <div class="callout insight">
+        <strong>漏点会互相遮挡。</strong>
+        第一个可见的分歧未必是最上游的原因：大的漂移会掩盖小的。预处理这个漏点，是在两个依赖 batch 的漏点被堵上之后才变得可观测的。修复、重测、再重复——直到每个边界都一致。
+      </div>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 262" role="img" aria-label="Figure 4: four snapshots of the investigation. Round 1: the first differing tensor is in the codec LM. Round 2: identical tokens go in but different audio comes out, so the vocoder leaks. Round 3: fresh runs at the same load still differ, so preprocessing leaks. Finally every boundary matches at every batch size.">
+        <defs>
+          <marker id="f4-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        </defs>
+        <text x="93" y="28" font-size="14" text-anchor="middle" class="b ts">Round 1</text>
+        <text x="291" y="28" font-size="14" text-anchor="middle" class="b ts">Round 2</text>
+        <text x="489" y="28" font-size="14" text-anchor="middle" class="b ts">Round 3</text>
+        <text x="687" y="28" font-size="14" text-anchor="middle" class="b ts">All closed</text>
+
+        <!-- round 1 -->
+        <rect class="box-u" x="10" y="42" width="166" height="32" rx="6"/><text x="22" y="63" font-size="12.5" class="tm">preprocessing</text><text x="164" y="63" font-size="14" text-anchor="end" class="b tm">?</text>
+        <rect class="box-r" x="10" y="82" width="166" height="32" rx="6"/><text x="22" y="103" font-size="12.5" class="ts">codec LM</text><text x="164" y="103" font-size="14" text-anchor="end" class="b tr">≠</text>
+        <rect class="box-u" x="10" y="122" width="166" height="32" rx="6"/><text x="22" y="143" font-size="12.5" class="tm">vocoder</text><text x="164" y="143" font-size="14" text-anchor="end" class="b tm">?</text>
+        <text x="93" y="182" font-size="12" text-anchor="middle" class="tm">first differing tensor:</text>
+        <text x="93" y="198" font-size="12" text-anchor="middle" class="tm">codec LM, first layer</text>
+        <line class="ln" x1="180" y1="98" x2="204" y2="98" marker-end="url(#f4-arr)"/>
+
+        <!-- round 2 -->
+        <rect class="box-u" x="208" y="42" width="166" height="32" rx="6"/><text x="220" y="63" font-size="12.5" class="tm">preprocessing</text><text x="362" y="63" font-size="14" text-anchor="end" class="b tm">?</text>
+        <rect class="box-e" x="208" y="82" width="166" height="32" rx="6"/><text x="220" y="103" font-size="12.5" class="ts">codec LM</text><text x="362" y="103" font-size="14" text-anchor="end" class="b te">=</text>
+        <rect class="box-r" x="208" y="122" width="166" height="32" rx="6"/><text x="220" y="143" font-size="12.5" class="ts">vocoder</text><text x="362" y="143" font-size="14" text-anchor="end" class="b tr">≠</text>
+        <text x="291" y="182" font-size="12" text-anchor="middle" class="tm">same tokens in,</text>
+        <text x="291" y="198" font-size="12" text-anchor="middle" class="tm">different audio out</text>
+        <line class="ln" x1="378" y1="98" x2="402" y2="98" marker-end="url(#f4-arr)"/>
+
+        <!-- round 3 -->
+        <rect class="box-r" x="406" y="42" width="166" height="32" rx="6"/><text x="418" y="63" font-size="12.5" class="ts">preprocessing</text><text x="560" y="63" font-size="14" text-anchor="end" class="b tr">≠</text>
+        <rect class="box-e" x="406" y="82" width="166" height="32" rx="6"/><text x="418" y="103" font-size="12.5" class="ts">codec LM</text><text x="560" y="103" font-size="14" text-anchor="end" class="b te">=</text>
+        <rect class="box-e" x="406" y="122" width="166" height="32" rx="6"/><text x="418" y="143" font-size="12.5" class="ts">vocoder</text><text x="560" y="143" font-size="14" text-anchor="end" class="b te">=</text>
+        <text x="489" y="182" font-size="12" text-anchor="middle" class="tm">same load, fresh runs</text>
+        <text x="489" y="198" font-size="12" text-anchor="middle" class="tm">still differ</text>
+        <line class="ln" x1="576" y1="98" x2="600" y2="98" marker-end="url(#f4-arr)"/>
+
+        <!-- closed -->
+        <rect class="box-e" x="604" y="42" width="166" height="32" rx="6"/><text x="616" y="63" font-size="12.5" class="ts">preprocessing</text><text x="758" y="63" font-size="14" text-anchor="end" class="b te">=</text>
+        <rect class="box-e" x="604" y="82" width="166" height="32" rx="6"/><text x="616" y="103" font-size="12.5" class="ts">codec LM</text><text x="758" y="103" font-size="14" text-anchor="end" class="b te">=</text>
+        <rect class="box-e" x="604" y="122" width="166" height="32" rx="6"/><text x="616" y="143" font-size="12.5" class="ts">vocoder</text><text x="758" y="143" font-size="14" text-anchor="end" class="b te">=</text>
+        <text x="687" y="182" font-size="12" text-anchor="middle" class="tm">every boundary equal</text>
+        <text x="687" y="198" font-size="12" text-anchor="middle" class="tm">at every batch size</text>
+
+        <line class="grid" x1="10" y1="220" x2="770" y2="220"/>
+        <text x="390" y="246" font-size="12.5" text-anchor="middle" class="ts">Each fix exposes the next, smaller leak: close it, re-measure, repeat.</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 4 · The leaks surfaced one at a time.</strong> “≠” marks the stage where the first divergence was found, “=” a stage whose output hashes equal alone and batched, “?” a stage not yet observable. Each fix removed the largest remaining drift and exposed a smaller one hidden behind it.</span>
+        <span class="lang-zh"><strong>图 4 · 漏点是一个接一个浮现的。</strong>“≠”表示发现首个分歧的阶段，“=”表示单独与混批运行时输出哈希相同的阶段，“?”表示尚不可观测。每次修复都去掉当前最大的漂移，并暴露出原本被它遮住的更小漂移。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 5 ============================== -->
+    <h2 id="s5"><span class="lang-en">5. Measured: a “deterministic” switch is not batch invariance</span><span class="lang-zh">5. 实测：“deterministic 开关”不等于 batch 不变性</span></h2>
+    <div class="lang-en">
+      <p>A persistent belief in serving teams is that turning on the framework's deterministic mode buys batch invariance. To test it directly, I ran a small probe on an H200: fix one request row, run it inside batches of growing size, and compare it bit for bit with the batch-of-one result — fixed seeds, reduced-precision shortcuts (TF32) disabled. Figure 5 summarises the outcome.</p>
+      <ul>
+        <li><strong>Matrix multiply</strong> stays exact until the library switches to a different kernel at a larger batch size; from then on a small fraction of outputs change. The deterministic switch changes nothing — it pins replay, not kernel choice. A telltale: the drift appears exactly where latency drops, because the library has just picked a faster kernel.</li>
+        <li><strong>Attention.</strong> The default fused kernel was invariant at every size tested. Turning the deterministic switch on forced a fallback kernel that <em>broke</em> batch invariance — and ran roughly twice as slow.</li>
+        <li><strong>Vocoder-style causal convolution</strong> in bfloat16 drifts non-monotonically: some batch sizes are exact, others are not — the signature of per-shape algorithm selection. The same layers in fp32 stayed exact at every size, and at the largest sizes were not even slower, because the bfloat16 path had fallen back to a slow algorithm.</li>
+      </ul>
+      <p>Batch invariance is a property of <em>which kernel runs at which shape</em>, not of a flag. The only reliable check is a direct differential test at the shapes you actually serve.</p>
+    </div>
+    <div class="lang-zh">
+      <p>推理团队里流传着一个顽固的误解：打开框架的确定性模式就能买到 batch 不变性。为了直接验证，我在一张 H200 上做了个小探针：固定一条请求行，把它放进越来越大的 batch 里运行，与 batch=1 的结果逐比特比较——固定种子，关闭 TF32 这类降精度捷径。结果汇总在图 5。</p>
+      <ul>
+        <li><strong>矩阵乘</strong>一直精确一致，直到库在更大的 batch 上换了一个 kernel；从那以后有一小部分输出发生变化。确定性开关对此毫无作用——它固定的是重放，不是 kernel 的选择。一个明显的信号：漂移恰好出现在延迟下降的地方，因为库刚刚换上了更快的 kernel。</li>
+        <li><strong>Attention。</strong>默认的融合 kernel 在所有测过的尺寸上都是不变的。打开确定性开关后，被迫退回的备用 kernel 反而<em>破坏</em>了 batch 不变性——还慢了约一倍。</li>
+        <li><strong>vocoder 风格的因果卷积</strong>在 bfloat16 下呈非单调漂移：有的 batch size 精确，有的不精确——这是按形状选择算法的典型特征。同样的层用 fp32 在每个尺寸上都保持精确，而且在最大的尺寸上甚至不更慢，因为 bfloat16 路径退回到了一个慢算法。</li>
+      </ul>
+      <p>batch 不变性是“<em>哪个 kernel 在哪种形状下运行</em>”的性质，而不是某个开关的性质。唯一可靠的检查，是在你实际服务的形状上直接做差分测试。</p>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 350" role="img" aria-label="Figure 5: heatmap of measured batch invariance on an H200. Rows are operators, columns are batch sizes 1 to 64. Matrix multiply drifts only at the largest batch sizes; default attention is invariant; attention with the deterministic flag drifts from batch 4 upward; bfloat16 causal convolution drifts at batch 2, 16 and 32 but not 4 or 8; fp32 causal convolution is exact everywhere.">
+        <text x="258" y="28" font-size="12" class="tm">batch size →</text>
+        <text x="12" y="50" font-size="11.5" class="tm">operator · precision</text>
+        <text x="281" y="50" font-size="12.5" text-anchor="middle" class="ts">1</text>
+        <text x="331" y="50" font-size="12.5" text-anchor="middle" class="ts">2</text>
+        <text x="381" y="50" font-size="12.5" text-anchor="middle" class="ts">4</text>
+        <text x="431" y="50" font-size="12.5" text-anchor="middle" class="ts">8</text>
+        <text x="481" y="50" font-size="12.5" text-anchor="middle" class="ts">16</text>
+        <text x="531" y="50" font-size="12.5" text-anchor="middle" class="ts">32</text>
+        <text x="581" y="50" font-size="12.5" text-anchor="middle" class="ts">64</text>
+    <text x="12" y="84" font-size="13" class="ts">Matrix multiply · bf16</text>
+    <g><title>Matrix multiply · bf16, batch 1: the reference run</title><rect class="hm-ref" x="258" y="62" width="46" height="34" rx="4"/><text x="281" y="84" font-size="11" text-anchor="middle" class="tm">ref</text></g>
+    <g><title>Matrix multiply · bf16, batch 2: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="308" y="62" width="46" height="34" rx="4"/><text x="331" y="84" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Matrix multiply · bf16, batch 4: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="358" y="62" width="46" height="34" rx="4"/><text x="381" y="84" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Matrix multiply · bf16, batch 8: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="408" y="62" width="46" height="34" rx="4"/><text x="431" y="84" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Matrix multiply · bf16, batch 16: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="458" y="62" width="46" height="34" rx="4"/><text x="481" y="84" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Matrix multiply · bf16, batch 32: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="508" y="62" width="46" height="34" rx="4"/><text x="531" y="84" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Matrix multiply · bf16, batch 64: 0.3% of outputs differ from the batch-of-1 result</title><rect class="hm-1" x="558" y="62" width="46" height="34" rx="4"/><text x="581" y="84" font-size="11.5" text-anchor="middle" class="ts">0.3%</text></g>
+    <text x="12" y="122" font-size="13" class="ts">Matrix multiply · fp16</text>
+    <g><title>Matrix multiply · fp16, batch 1: the reference run</title><rect class="hm-ref" x="258" y="100" width="46" height="34" rx="4"/><text x="281" y="122" font-size="11" text-anchor="middle" class="tm">ref</text></g>
+    <g><title>Matrix multiply · fp16, batch 2: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="308" y="100" width="46" height="34" rx="4"/><text x="331" y="122" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Matrix multiply · fp16, batch 4: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="358" y="100" width="46" height="34" rx="4"/><text x="381" y="122" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Matrix multiply · fp16, batch 8: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="408" y="100" width="46" height="34" rx="4"/><text x="431" y="122" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Matrix multiply · fp16, batch 16: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="458" y="100" width="46" height="34" rx="4"/><text x="481" y="122" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Matrix multiply · fp16, batch 32: 0.9% of outputs differ from the batch-of-1 result</title><rect class="hm-1" x="508" y="100" width="46" height="34" rx="4"/><text x="531" y="122" font-size="11.5" text-anchor="middle" class="ts">0.9%</text></g>
+    <g><title>Matrix multiply · fp16, batch 64: 1.6% of outputs differ from the batch-of-1 result</title><rect class="hm-2" x="558" y="100" width="46" height="34" rx="4"/><text x="581" y="122" font-size="11.5" text-anchor="middle" class="ts">1.6%</text></g>
+    <text x="12" y="170" font-size="13" class="ts">Attention · default kernel</text>
+    <g><title>Attention · default kernel, batch 1: the reference run</title><rect class="hm-ref" x="258" y="148" width="46" height="34" rx="4"/><text x="281" y="170" font-size="11" text-anchor="middle" class="tm">ref</text></g>
+    <g><title>Attention · default kernel, batch 2: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="308" y="148" width="46" height="34" rx="4"/><text x="331" y="170" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Attention · default kernel, batch 4: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="358" y="148" width="46" height="34" rx="4"/><text x="381" y="170" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Attention · default kernel, batch 8: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="408" y="148" width="46" height="34" rx="4"/><text x="431" y="170" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Attention · default kernel, batch 16: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="458" y="148" width="46" height="34" rx="4"/><text x="481" y="170" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Attention · default kernel, batch 32: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="508" y="148" width="46" height="34" rx="4"/><text x="531" y="170" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Attention · default kernel, batch 64: not measured</title><rect class="hm-na" x="558" y="148" width="46" height="34" rx="4"/><text x="581" y="170" font-size="13" text-anchor="middle" class="tm">–</text></g>
+    <text x="12" y="208" font-size="13" class="ts">Attention · deterministic flag</text>
+    <g><title>Attention · deterministic flag, batch 1: the reference run</title><rect class="hm-ref" x="258" y="186" width="46" height="34" rx="4"/><text x="281" y="208" font-size="11" text-anchor="middle" class="tm">ref</text></g>
+    <g><title>Attention · deterministic flag, batch 2: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="308" y="186" width="46" height="34" rx="4"/><text x="331" y="208" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Attention · deterministic flag, batch 4: 18.0% of outputs differ from the batch-of-1 result</title><rect class="hm-3" x="358" y="186" width="46" height="34" rx="4"/><text x="381" y="208" font-size="11.5" text-anchor="middle" class="tw">18%</text></g>
+    <g><title>Attention · deterministic flag, batch 8: 18.0% of outputs differ from the batch-of-1 result</title><rect class="hm-3" x="408" y="186" width="46" height="34" rx="4"/><text x="431" y="208" font-size="11.5" text-anchor="middle" class="tw">18%</text></g>
+    <g><title>Attention · deterministic flag, batch 16: 18.0% of outputs differ from the batch-of-1 result</title><rect class="hm-3" x="458" y="186" width="46" height="34" rx="4"/><text x="481" y="208" font-size="11.5" text-anchor="middle" class="tw">18%</text></g>
+    <g><title>Attention · deterministic flag, batch 32: 18.0% of outputs differ from the batch-of-1 result</title><rect class="hm-3" x="508" y="186" width="46" height="34" rx="4"/><text x="531" y="208" font-size="11.5" text-anchor="middle" class="tw">18%</text></g>
+    <g><title>Attention · deterministic flag, batch 64: not measured</title><rect class="hm-na" x="558" y="186" width="46" height="34" rx="4"/><text x="581" y="208" font-size="13" text-anchor="middle" class="tm">–</text></g>
+    <text x="12" y="256" font-size="13" class="ts">Causal conv (vocoder) · bf16</text>
+    <g><title>Causal conv (vocoder) · bf16, batch 1: the reference run</title><rect class="hm-ref" x="258" y="234" width="46" height="34" rx="4"/><text x="281" y="256" font-size="11" text-anchor="middle" class="tm">ref</text></g>
+    <g><title>Causal conv (vocoder) · bf16, batch 2: 0.9% of outputs differ from the batch-of-1 result</title><rect class="hm-1" x="308" y="234" width="46" height="34" rx="4"/><text x="331" y="256" font-size="11.5" text-anchor="middle" class="ts">0.9%</text></g>
+    <g><title>Causal conv (vocoder) · bf16, batch 4: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="358" y="234" width="46" height="34" rx="4"/><text x="381" y="256" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Causal conv (vocoder) · bf16, batch 8: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="408" y="234" width="46" height="34" rx="4"/><text x="431" y="256" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Causal conv (vocoder) · bf16, batch 16: 1.0% of outputs differ from the batch-of-1 result</title><rect class="hm-2" x="458" y="234" width="46" height="34" rx="4"/><text x="481" y="256" font-size="11.5" text-anchor="middle" class="ts">1.0%</text></g>
+    <g><title>Causal conv (vocoder) · bf16, batch 32: 1.0% of outputs differ from the batch-of-1 result</title><rect class="hm-2" x="508" y="234" width="46" height="34" rx="4"/><text x="531" y="256" font-size="11.5" text-anchor="middle" class="ts">1.0%</text></g>
+    <g><title>Causal conv (vocoder) · bf16, batch 64: not measured</title><rect class="hm-na" x="558" y="234" width="46" height="34" rx="4"/><text x="581" y="256" font-size="13" text-anchor="middle" class="tm">–</text></g>
+    <text x="12" y="294" font-size="13" class="ts">Causal conv (vocoder) · fp32</text>
+    <g><title>Causal conv (vocoder) · fp32, batch 1: the reference run</title><rect class="hm-ref" x="258" y="272" width="46" height="34" rx="4"/><text x="281" y="294" font-size="11" text-anchor="middle" class="tm">ref</text></g>
+    <g><title>Causal conv (vocoder) · fp32, batch 2: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="308" y="272" width="46" height="34" rx="4"/><text x="331" y="294" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Causal conv (vocoder) · fp32, batch 4: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="358" y="272" width="46" height="34" rx="4"/><text x="381" y="294" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Causal conv (vocoder) · fp32, batch 8: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="408" y="272" width="46" height="34" rx="4"/><text x="431" y="294" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Causal conv (vocoder) · fp32, batch 16: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="458" y="272" width="46" height="34" rx="4"/><text x="481" y="294" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Causal conv (vocoder) · fp32, batch 32: bit-identical to the batch-of-1 result</title><rect class="hm-eq" x="508" y="272" width="46" height="34" rx="4"/><text x="531" y="294" font-size="15" text-anchor="middle" class="te">=</text></g>
+    <g><title>Causal conv (vocoder) · fp32, batch 64: not measured</title><rect class="hm-na" x="558" y="272" width="46" height="34" rx="4"/><text x="581" y="294" font-size="13" text-anchor="middle" class="tm">–</text></g>
+        <text x="618" y="92" font-size="11.5" class="tm">starts at a kernel switch;</text>
+        <text x="618" y="107" font-size="11.5" class="tm">deterministic flag: same</text>
+        <text x="618" y="169" font-size="11.5" class="tm">invariant everywhere</text>
+        <text x="618" y="201" font-size="11.5" class="tm">fallback kernel: less</text>
+        <text x="618" y="216" font-size="11.5" class="tm">invariant, ~2× slower</text>
+        <text x="618" y="255" font-size="11.5" class="tm">non-monotonic in size</text>
+        <text x="618" y="293" font-size="11.5" class="tm">exact at every size</text>
+
+        <rect class="hm-eq" x="12" y="318" width="16" height="16" rx="3"/>
+        <text x="34" y="331" font-size="11.5" class="tm">bit-identical to batch of 1</text>
+        <rect class="hm-1" x="214" y="318" width="16" height="16" rx="3"/>
+        <text x="236" y="331" font-size="11.5" class="tm">&lt; 1% of outputs differ</text>
+        <rect class="hm-2" x="384" y="318" width="16" height="16" rx="3"/>
+        <text x="406" y="331" font-size="11.5" class="tm">1–5%</text>
+        <rect class="hm-3" x="454" y="318" width="16" height="16" rx="3"/>
+        <text x="476" y="331" font-size="11.5" class="tm">&gt; 5%</text>
+        <rect class="hm-na" x="524" y="318" width="16" height="16" rx="3"/>
+        <text x="546" y="331" font-size="11.5" class="tm">not measured</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 5 · Measured batch invariance on an H200</strong> (fixed seeds, TF32 off). Each cell compares one fixed request row computed inside a batch of the given size with the same row computed alone. Matrix-multiply rows look the same with the deterministic flag on or off. Hover a cell for details.</span>
+        <span class="lang-zh"><strong>图 5 · H200 上实测的 batch 不变性</strong>（固定种子，关闭 TF32）。每个格子比较同一条固定请求行：放在给定大小的 batch 里计算 vs. 单独计算。矩阵乘两行在打开或关闭 deterministic 开关时完全相同。鼠标悬停可看细节。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 6 ============================== -->
+    <h2 id="s6"><span class="lang-en">6. What existing approaches cover — and their shared blind spot</span><span class="lang-zh">6. 现有方案覆盖了什么，又共同漏掉了什么</span></h2>
+    <div class="lang-en">
+      <p>Recent work on deterministic text serving falls into three families. Each transfers to multimodal pipelines, at a price:</p>
+      <ul>
+        <li><strong>Fix the order</strong> — batch-invariant kernels that use one reduction order at every batch size (the batch-invariant operator approach popularised by Thinking Machines; tree-structured reductions that stay invariant across tensor-parallel layouts, such as TBIK). Price: <em>coverage</em>. Every reduction in every stage must be replaced, and a single private fast path silently breaks the guarantee — exactly what happened in the case study.</li>
+        <li><strong>Fix the shape</strong> — pad or bucket to fixed shapes, or run at batch size one (CoRun-style fixed padding; the vocoder fix above). Price: <em>throughput</em>. It works for any stage, which makes it a good fallback for small stages that are hard to rewrite.</li>
+        <li><strong>Verify, then commit</strong> — decode on the fast path, check against a canonical-shape pass, and roll back on mismatch (LLM-42; margin-gated verification such as MarginGate). Price: it needs a discrete output to compare and a margin to decide when checking is necessary. Continuous latents offer neither.</li>
+      </ul>
+      <p>Caches deserve a note of their own: a prefix-cache hit and a cold recomputation run different kernels on different shapes, so warm and cold paths must be audited separately. Approximate-recovery schemes that trade exact equality for perceptual similarity offer a different guarantee altogether. Most importantly, all three families reason about a <em>single</em> forward pass. None of them says what must be saved for the <em>next</em> pass — the continuation — to come out the same.</p>
+    </div>
+    <div class="lang-zh">
+      <p>近来关于确定性文本推理的工作大致分三类。每一类都能迁移到多模态流水线，但都有代价：</p>
+      <ul>
+        <li><strong>固定顺序</strong>——在任何 batch size 下都用同一种归约顺序的 batch 不变 kernel（Thinking Machines 推广开的 batch-invariant 算子思路；TBIK 这类跨张量并行布局保持不变的树形归约）。代价是<em>覆盖面</em>：每个阶段的每一次归约都得替换，而只要有一条私有快速路径，保证就会悄悄失效——案例里正是如此。</li>
+        <li><strong>固定形状</strong>——padding 或分桶到固定形状，或者干脆 batch=1 运行（CoRun 式的固定 padding；上面 vocoder 的修复）。代价是<em>吞吐</em>。它对任何阶段都管用，因此很适合作为那些小而难改写的阶段的兜底。</li>
+        <li><strong>先校验再提交</strong>——在快速路径上解码，再与规范形状的一遍比对，不一致就回滚（LLM-42；MarginGate 这类按 margin 触发的校验）。代价是它需要一个可比对的离散输出，以及一个判断何时需要校验的 margin。连续潜变量两者都没有。</li>
+      </ul>
+      <p>缓存值得单独一提：prefix cache 命中与冷启动重算跑的是不同形状上的不同 kernel，所以热路径和冷路径必须分别审计。以感知相似度代替精确相等的近似恢复方案，提供的则是另一种保证。更重要的是，这三类方法都只关心<em>一次</em>前向。没有一个说明：要让<em>下一次</em>前向——也就是续写——结果相同，需要保存什么。</p>
+    </div>
+
+    <!-- ============================== 7 ============================== -->
+    <h2 id="s7"><span class="lang-en">7. From one deterministic pass to a deterministic continuation</span><span class="lang-zh">7. 从一次确定的前向，到确定的续写</span></h2>
+    <div class="lang-en">
+      <p>A clip that matches between batch size one and batch size thirty-two is the starting line, not the finish. Real interactive sessions pause and resume, get preempted when memory runs short, evict old context from a sliding window, and stream in chunks — and when they resume, it is usually inside a different batch.</p>
+      <p>The first principle is simple: <strong>the future output is a function of state.</strong> A continuation is reproducible only if (a) the snapshot contains <em>all</em> of the state the future depends on, and (b) the code that consumes it is itself batch-invariant. Restoring the language model's KV cache covers a fraction of that state. The complete set:</p>
+      <ol>
+        <li><strong>KV cache, exactly as written</strong> — including whether position encoding was applied before or after storage. If evicted KV is recomputed instead of restored, the recomputation runs at a different shape and must be batch-invariant too.</li>
+        <li><strong>Per-request RNG cursors</strong> — for token sampling <em>and</em> for flow/diffusion noise draws. They must be counters owned by the request, not positions in a generator shared with other requests.</li>
+        <li><strong>Solver state</strong> of continuous decoders — the current latent and where the solver is in its schedule.</li>
+        <li><strong>Vocoder streaming history</strong> — the receptive-field context of causal convolutions and the overlap-add tail that has not been emitted yet.</li>
+        <li><strong>The emitted boundary</strong> — exactly which samples the client has already played and which are still buffered.</li>
+        <li><strong>Eviction decisions.</strong> A finite attention window implies a finite replay history only if <em>what</em> gets evicted is itself decided deterministically.</li>
+      </ol>
+    </div>
+    <div class="lang-zh">
+      <p>一段 clip 在 batch=1 和 batch=32 之间一致，只是起跑线，不是终点。真实的交互会话会暂停与恢复、在显存紧张时被抢占、从滑动窗口里驱逐旧上下文、按 chunk 流式输出——而恢复时，通常已经身处另一个 batch。</p>
+      <p>第一性原理很简单：<strong>未来的输出是状态的函数。</strong>续写可复现，当且仅当 (a) 快照包含了未来所依赖的<em>全部</em>状态，且 (b) 消费这些状态的代码本身是 batch 不变的。只恢复语言模型的 KV cache，只覆盖了这份状态的一小部分。完整清单是：</p>
+      <ol>
+        <li><strong>KV cache，按写入时的原样保存</strong>——包括位置编码是在写入前还是写入后施加的。如果被驱逐的 KV 选择重算而不是恢复，重算发生在不同形状上，同样必须 batch 不变。</li>
+        <li><strong>逐请求的 RNG 游标</strong>——token 采样的，<em>以及</em> flow/diffusion 噪声抽样的。它们必须是请求自己持有的计数器，而不是与其他请求共享的生成器里的某个位置。</li>
+        <li><strong>连续解码器的求解器状态</strong>——当前潜变量，以及求解器走到了调度表的哪一步。</li>
+        <li><strong>Vocoder 的流式历史</strong>——因果卷积感受野里的上下文，以及尚未输出的 overlap-add 尾巴。</li>
+        <li><strong>已输出边界</strong>——客户端到底已经播放了哪些采样点、哪些还在缓冲区里。</li>
+        <li><strong>驱逐决策。</strong>有限的注意力窗口只有在“驱逐什么”本身是确定性决定的前提下，才意味着有限的重放历史。</li>
+      </ol>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 360" role="img" aria-label="Figure 6: a streaming session is suspended by a pause, preemption or eviction and later resumed inside a different batch. The snapshot must contain the KV cache, RNG cursors, solver state, vocoder history, emitted boundary and eviction decisions. Restoring only the KV cache makes the continuation drift; restoring the full state with invariant kernels makes it bit-identical.">
+        <defs>
+          <marker id="f6-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        </defs>
+        <rect class="box-h" x="40" y="28" width="180" height="56" rx="10"/>
+        <text x="130" y="53" font-size="14" text-anchor="middle" class="b ts">Streaming</text>
+        <text x="130" y="71" font-size="11.5" text-anchor="middle" class="tm">chunks go to the client</text>
+        <rect class="box" x="560" y="28" width="180" height="56" rx="10"/>
+        <text x="650" y="53" font-size="14" text-anchor="middle" class="b ts">Suspended</text>
+        <text x="650" y="71" font-size="11.5" text-anchor="middle" class="tm">GPU slot released</text>
+        <line class="ln" x1="224" y1="46" x2="554" y2="46" marker-end="url(#f6-arr)"/>
+        <text x="390" y="38" font-size="12.5" text-anchor="middle" class="ts">pause · preempt · evict context</text>
+        <line class="ln" x1="556" y1="68" x2="226" y2="68" marker-end="url(#f6-arr)"/>
+        <text x="390" y="86" font-size="12.5" text-anchor="middle" class="ts">resume — usually inside a different batch</text>
+        <line class="ln" x1="650" y1="86" x2="650" y2="118" marker-end="url(#f6-arr)"/>
+        <text x="660" y="106" font-size="12" class="tm">snapshot</text>
+
+        <rect class="box-u" x="20" y="122" width="740" height="162" rx="10"/>
+        <text x="36" y="146" font-size="13.5" class="b ts">Continuation state = everything the future output depends on</text>
+        <rect class="box-h" x="36" y="158" width="228" height="50" rx="8"/>
+        <text x="48" y="179" font-size="12.5" class="b ts">KV cache, as written</text>
+        <text x="48" y="197" font-size="11.5" class="tm">usually the only part saved</text>
+        <rect class="box" x="276" y="158" width="228" height="50" rx="8"/>
+        <text x="288" y="179" font-size="12.5" class="b ts">RNG cursors</text>
+        <text x="288" y="197" font-size="11.5" class="tm">sampling + noise, per request</text>
+        <rect class="box" x="516" y="158" width="228" height="50" rx="8"/>
+        <text x="528" y="179" font-size="12.5" class="b ts">Solver state</text>
+        <text x="528" y="197" font-size="11.5" class="tm">current latent + schedule step</text>
+        <rect class="box" x="36" y="218" width="228" height="50" rx="8"/>
+        <text x="48" y="239" font-size="12.5" class="b ts">Vocoder history</text>
+        <text x="48" y="257" font-size="11.5" class="tm">conv context + overlap-add tail</text>
+        <rect class="box" x="276" y="218" width="228" height="50" rx="8"/>
+        <text x="288" y="239" font-size="12.5" class="b ts">Emitted boundary</text>
+        <text x="288" y="257" font-size="11.5" class="tm">played vs. still buffered</text>
+        <rect class="box" x="516" y="218" width="228" height="50" rx="8"/>
+        <text x="528" y="239" font-size="12.5" class="b ts">Eviction decisions</text>
+        <text x="528" y="257" font-size="11.5" class="tm">must be deterministic too</text>
+
+        <rect class="box-r" x="20" y="298" width="364" height="50" rx="8"/>
+        <text x="36" y="319" font-size="12.5" class="b ts">Restore only the KV cache</text>
+        <text x="36" y="337" font-size="12" class="tr">→ the continuation drifts</text>
+        <rect class="box-e" x="396" y="298" width="364" height="50" rx="8"/>
+        <text x="412" y="319" font-size="12.5" class="b ts">Restore the full state + invariant kernels</text>
+        <text x="412" y="337" font-size="12" class="te">→ the continuation is bit-identical</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 6 · Continuation closure.</strong> When a session is suspended — paused, preempted, or trimmed by eviction — and later resumed inside a different batch, its continuation is reproducible only if the snapshot covers every piece of state the future depends on and the code that resumes it is batch-invariant.</span>
+        <span class="lang-zh"><strong>图 6 · 续写闭包。</strong>会话被挂起（暂停、抢占或被驱逐裁剪）之后在另一个 batch 中恢复时，只有快照覆盖了未来所依赖的全部状态、且恢复执行的代码是 batch 不变的，续写才可复现。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 8 ============================== -->
+    <h2 id="s8"><span class="lang-en">8. What “deterministic” should promise</span><span class="lang-zh">8. “确定性”应该承诺什么</span></h2>
+    <div class="lang-en">
+      <p>Bitwise equality and perceptual similarity answer different questions, and mixing them lets one hide regressions in the other. A rigorous evaluation of a multimodal serving system should report four tiers separately:</p>
+      <ol>
+        <li><strong>Discrete identity</strong> — exact match of every token in every codebook. Hash to detect, diff tensors to localise.</li>
+        <li><strong>Continuous parity</strong> — bitwise equality of latents and raw waveform, or a stated error bound against a high-precision reference. Matching 16-bit PCM does not prove that the upstream float states matched.</li>
+        <li><strong>Delivery cost</strong> — latency tails, streaming jitter and underruns, and the throughput penalty against a <em>strong</em> baseline (one that already uses fixed shapes and captured graphs).</li>
+        <li><strong>Perceptual floor</strong> — intelligibility, speaker similarity and quality, kept apart from the agreement metrics.</li>
+      </ol>
+      <p>The clearest next step is to replace the conservative fixed-shape vocoder with a stage-hybrid plan: batch-invariant kernels where they are cheap, fixed shapes or verified chunks where they are not, measured head-to-head against unconstrained serving and fixed-padding baselines.</p>
+      <div class="callout good">
+        <strong>Takeaway</strong>
+        Determinism in multimodal serving is not a kernel flag. It is a closure property — over every stage, every boundary, and every piece of state the future depends on.
+      </div>
+    </div>
+    <div class="lang-zh">
+      <p>逐比特相等和感知相似回答的是不同的问题，把它们混在一起，就会让其中一个掩盖另一个的退化。严谨评估一个多模态推理系统，应当分开报告四个层级：</p>
+      <ol>
+        <li><strong>离散一致</strong>——每个 codebook 的每个 token 精确相等。用哈希检测，用张量 diff 定位。</li>
+        <li><strong>连续一致</strong>——潜变量和原始波形逐比特相等，或相对高精度参考给出明确的误差上界。16 位 PCM 一致，并不能证明上游的浮点状态一致。</li>
+        <li><strong>交付代价</strong>——延迟尾部、流式抖动与卡顿，以及相对一个<em>强</em>基线（已经用上固定形状和图捕获的基线）的吞吐损失。</li>
+        <li><strong>感知底线</strong>——可懂度、说话人相似度和音质，与一致性指标分开报告。</li>
+      </ol>
+      <p>最清晰的下一步，是用分阶段混合方案替换保守的固定形状 vocoder：代价低的地方用 batch 不变 kernel，代价高的地方用固定形状或经过校验的 chunk，并与无约束推理和固定 padding 两种基线正面对比。</p>
+      <div class="callout good">
+        <strong>结论</strong>
+        多模态推理里的确定性不是一个 kernel 开关，而是一种闭包性质——覆盖每个阶段、每个边界，以及未来所依赖的每一份状态。
+      </div>
+    </div>
+
+    <div class="post-nav">
+      <a class="post-nav-card" href="speculative-full-duplex-minicpmo.html"><span class="post-nav-lbl"><span class="lang-en">← Newer Post (2026-10-27)</span><span class="lang-zh">← 较新文章（2026-10-27）</span></span><span class="post-nav-title">DSpark Speculative Decoding &amp; Full-Duplex MiniCPM-o</span></a>
+      <a class="post-nav-card" href="llm-inference-overlap-7-levels.html"><span class="post-nav-lbl"><span class="lang-en">Older Post (2026-09-18) →</span><span class="lang-zh">较早文章（2026-09-18）→</span></span><span class="post-nav-title">A Seven-Level Field Guide to Overlap in Inference</span></a>
+    </div>
+  </main>
+</div>
+<script src="../js/article.js"></script>
+</body>
+</html>

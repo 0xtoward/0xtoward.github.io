@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OSI 与多阶段系统化搜参的物理边界 — 娄群</title>
+  <link rel="stylesheet" href="../css/style.css">
+  <link rel="stylesheet" href="../css/article.css">
+  <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("ql_theme") || "light");</script>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-inner">
+    <div class="nav-left">
+      <a href="../index.html" class="nav-logo">QL</a>
+      <span class="local-pill">Blog Paper #5 · OSI &amp; Param Search</span>
+    </div>
+    <div class="nav-controls">
+      <a href="../index.html#writing" class="ctrl-btn" style="width:auto;padding:0 12px;">← 返回列表</a>
+      <button class="ctrl-btn" id="theme-toggle" title="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+    </div>
+  </div>
+</nav>
+
+<div class="article-shell">
+  <aside class="toc-sidebar">
+    <div class="toc-heading">目录 / Contents</div>
+    <div class="toc-list">
+      <a href="#s1">1. OSI 架构解剖：五个角色只有两个是 LLM</a>
+      <a href="#s2">2. 物理诊断量 (d, h) 与碰撞律 2/(1+h)</a>
+      <a href="#s3">3. Stall-Free Start：比 QPS 诚实的流式 Goodput 判据</a>
+      <a href="#s4">4. H200 实测：Qwen3-TTS 与 Drama 3 的 98 格边界</a>
+      <a href="#s5">5. 当考试把部署旋钮锁死时，搜参还剩什么价值</a>
+    </div>
+  </aside>
+
+  <main class="article-main">
+    <a class="crumb" href="../index.html#writing">← 返回 Blog Papers</a>
+    <h1 class="article-title">当 Agent 开始自己调性能：评测卫生、GPU 忙碌密度 (d, h) 与系统化搜参的物理边界</h1>
+    <div class="article-meta">
+      <span>作者：娄群 (Qun Lou)</span>
+      <span>2026-11-09</span>
+      <span>预计阅读 12 分钟</span>
+      <span>依据：<code>OpenRSI-Index</code> · <code>osi #8/#7</code> · H200 公开实测</span>
+    </div>
+
+    <div class="article-lead">
+      <strong>核心张力：</strong>一套好的自主性能优化基础设施（OSI），必须把“部署调参收益”和“代码重构收益”在规则上隔离开；而真正高级的搜参体系，绝不是暴力扫网格或按 MPS 给固定先验折扣，而是用两个诊断量 <code>(d, h)</code> 看清卡到底喂饱没有，再把决策与验证彻底解耦。
+    </div>
+
+    <h2 id="s1">1. OSI 架构解剖：五个角色只有两个是 LLM</h2>
+    <p>很多第一次看 OpenRSI / OSI 体系的人容易把 Harbor、Runner、Worker、Judge 混为一谈。其实整个系统只有两个角色用大模型思考，其余全部是确定性状态机与隔离容器：</p>
+    <ul>
+      <li><strong>Operator Agent（LLM）</strong>：读取校验和运行 Skill，立项、写死预算与硬件基线，跑完校验产物；中间 GPU 执行期间禁止临时改规则；</li>
+      <li><strong>Work Agent（LLM）</strong>：长驻工作容器里唯一读代码、做剖析（Nsight / py-spy / Request Ledger）、按 Playbook（我们沉淀了 <strong>78 张机制卡片 + 65 条负面边界条件</strong>，见 <code>osi #8 / #7</code>）提出优化假设并改代码的 Agent；</li>
+      <li><strong>Harbor 任务包 / RSI-Harness（文件与调度程序）</strong>：管快照投递、滚动噪声基线与 ABBA 交替顺序；</li>
+      <li><strong>Judge（每次重建的纯净容器）</strong>：只跑隐藏评测并算 Reward，决不留跨轮进程/显存/MPS 残留。端到端共设 <strong>27 道门</strong>：23 道与滚动基线对比的相对性能门 + 2 道绝对 QPS 门 + 2 道 WER 音质门（防止用音质换吞吐）。</li>
+    </ul>
+
+    <div class="figure-box">
+      <svg viewBox="0 0 860 190" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, sans-serif">
+        <rect width="860" height="190" rx="12" fill="var(--diagram-bg)"/>
+        <rect x="24" y="34" width="160" height="118" rx="10" fill="var(--diagram-box)" stroke="#0071e3"/>
+        <text x="104" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="#0071e3">Work Container</text>
+        <text x="104" y="84" text-anchor="middle" font-size="11" fill="var(--text-primary)">Work Agent (LLM)</text>
+        <text x="104" y="106" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">78 Cards + 65 Negatives</text>
+        <text x="104" y="128" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">Nsight / py-spy / Ledger</text>
+
+        <rect x="230" y="34" width="175" height="118" rx="10" fill="var(--diagram-box)" stroke="#b45309"/>
+        <text x="317" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="#b45309">RSI-Harness</text>
+        <text x="317" y="84" text-anchor="middle" font-size="11" fill="var(--text-primary)">Worker / Reviewer / Op</text>
+        <text x="317" y="106" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">Fresh Judge Container</text>
+        <text x="317" y="128" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">ABBA 交替 + 滚动基线</text>
+
+        <rect x="452" y="34" width="180" height="118" rx="10" fill="var(--diagram-box)" stroke="#0f766e"/>
+        <text x="542" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="#0f766e">27 道联合门槛</text>
+        <text x="542" y="84" text-anchor="middle" font-size="11" fill="var(--text-primary)">23 相对性能门</text>
+        <text x="542" y="106" text-anchor="middle" font-size="11" fill="var(--text-primary)">+ 2 绝对 QPS 门</text>
+        <text x="542" y="128" text-anchor="middle" font-size="11" fill="#0f766e">+ 2 WER 质量锚点</text>
+
+        <rect x="678" y="34" width="158" height="118" rx="10" fill="var(--diagram-box)" stroke="var(--diagram-stroke)"/>
+        <text x="757" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">搜参六步纪律</text>
+        <text x="757" y="84" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">① smoke / probe</text>
+        <text x="757" y="106" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">② freeze 只看探针定</text>
+        <text x="757" y="128" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">③ sweep/score 事后验</text>
+      </svg>
+      <div class="figure-cap">图 1 · OSI 闭环：确定性执行合约与“决策（只看探针） / 验证（独立扫描）”分离结构</div>
+    </div>
+
+    <h2 id="s2">2. 物理诊断量 (d, h) 与碰撞律 2/(1+h)</h2>
+    <p>早年一些自动调参 PR（如 sglang-omni 早期 PR #2134）喜欢给多副本配置贴一个固定先验折扣（分时 0.58、MPS 0.85），完全不看 GPU Trace——这本质上是拍脑袋，既分不清瓶颈在 CPU 还是 SM，也解释不了高并发下为什么不同模型涨幅天差地别。</p>
+    <p>物理上真正决定共享卡共存倍数的，只有两条直接从 <code>nsys</code> 区间并集算出来的量：</p>
+    <ul>
+      <li><strong>忙碌密度 <code>d</code>（Busy Density）</strong>：全部 kernel 运行时间区间的<strong>并集 ÷ 墙钟</strong>（绝不直接累加，否则重叠部分会算超 1）。<code>d</code> 低意味着 GPU 在等 CPU 或等批。</li>
+      <li><strong>重核占比 <code>h</code>（Heavy-Kernel Share）</strong>：只统计那些 <code>gridX·gridY·gridZ ≥ SM 数</code>（如 H200 132 SM）的重 kernel 并集占比。因为轻 kernel 的剩余空隙本就可以与邻居同驻 SM，<strong>只有铺满全 SM 的重 kernel 才会在 MPS 下逼退邻居</strong>。</li>
+    </ul>
+    <p>由此导出两个共置副本时的碰撞律：每个周期因撞上对方重 kernel 被拉长为 <code>1 + h</code>，两份总吞吐等于 <strong><code>2 / (1 + h)</code></strong>。推广到 <code>m</code> 份时放进负载相关闭排队网络（MVA）：以 <code>1 − d</code> 为 CPU think time，GPU 服务率 <code>μ(m) = min(m / (1 + (m−1)·h/d²), C)</code>——其中硬顶 <code>C</code> 由第二个探针 80 次二分拟合出来，避免对 8 份盲目外推，<code>h/d²</code> 则保证 <code>m=2</code> 时恰好穿回实测的 <code>2/(1+h)</code>。</p>
+
+    <h2 id="s3">3. Stall-Free Start：比 QPS 诚实的流式 Goodput 判据</h2>
+    <p>在流式 TTS 优化里，常见到一个致命错觉：某套配置把首包延迟 TTFA 压得很低，总体 QPS 也很漂亮，但用户听到的却是刚开口就断流卡顿。因此我们坚持引入单请求独立判据：</p>
+    <pre><code>goodput 判据 = TTFA + b ≤ S (如 0.5 s / 1.0 s / 3.0 s)
+b = max(0, max_m Σ_{j ≤ m} (g_j − a_j))   # 保证播放不断流的最小客户端预缓冲</code></pre>
+
+    <h2 id="s4">4. H200 实测：Qwen3-TTS 与 Drama 3 的 98 格边界</h2>
+    <p>我们在 H200（132 SM）上拿两条公开流水线做了完整端到端验证：</p>
+    <ul>
+      <li><strong>发现一 · Qwen3-TTS 上 (d, h) 的物理解释</strong>：C8 下实测 <code>d = 0.8702</code>，但 <code>h = 0.0675</code>（<code>2/(1+h) = 1.8735</code> 与 MVA 解完全吻合）！从 kernel 维度反推发现主干 <code>gemv_add</code> / <code>norm_qkv_rope</code> grid ≈128，<code>decode_attention</code> 只有 ≈55——全差一点填不满 132 SM！这直接解释了为什么加大 <code>max_running_requests</code> 和开 MPS 都能拿大收益；同时也观察到论文常说的“闭环比开环低估 21%”在 Qwen3-TTS 上反而倒挂（闭环高 5.7%），说明该修正系数绝不可硬编码。</li>
+      <li><strong>发现二 · Drama 3 H200 C16 98 格受控实验与伪收益剔除</strong>：以 Fresh Server + 钉死 CPU lane + A/A ±0.45% 噪声底跑完 2<sup>6−2</sup> Resolution IV 筛选。<code>async decode</code> 是基线里最大的单杠杆（+8.7%/+6.0%）；随后搜出的 4 项配置（vocoder batch 1 + overlap 16 + ramp [10,24,64] + prefill coalesce 4/10ms）把流式再推高 <strong>+3.74%</strong>、非流式 +1.58%、WER 稳在 0.85–0.91%；而全组最大的 60ms/20ms 合并虽能拉高吞吐，却卡死在 <strong>流式 TTFA median +5.5%</strong> 这道门上被精准刷掉；同时将 <code>top-priority stream</code> 证伪为零收益（因为各 Stage 跨独立 CUDA context 运行）。</li>
+    </ul>
+
+    <h2 id="s5">5. 当考试把部署旋钮锁死时，搜参还剩什么价值</h2>
+    <p>一个常被问的问题是：OSI 评测任务常常明确禁止 MPS、锁死 <code>max_running_requests</code>，这与部署搜参是不是冲突？答案是否定的：<strong>锁旋钮是考题设计的必然要求</strong>（否则 Agent 一行代码不改只靠开 MPS 就能白拿分数）。而在代码级攻关期间，搜参体系仍有三大不可替代的价值：<code>(d, h)</code> 诊断直接告诉你“是等 CPU、SM 没铺满、还是已经硬撞顶”；<code>TTFA + b</code> 守住流式体验；而 Fresh Server + 交替 A/B + A/A 基线则防止工程团队对着 1% 的机器抖动盲目庆祝。</p>
+
+    <div class="post-nav">
+      <a class="post-nav-card" href="review-bot-pu-eval.html"><span class="post-nav-lbl">← 上一篇</span><span class="post-nav-title">为什么历史 PR 评论骗了 Review Bot 评测</span></a>
+      <a class="post-nav-card" href="speculative-full-duplex-minicpmo.html"><span class="post-nav-lbl">下一篇 →</span><span class="post-nav-title">DSpark 投机解码与长上下文全双工引擎</span></a>
+    </div>
+  </main>
+</div>
+<script src="../js/article.js"></script>
+</body>
+</html>

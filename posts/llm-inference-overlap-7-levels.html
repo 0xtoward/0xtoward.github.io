@@ -1,0 +1,929 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light" data-lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>A Seven-Level Field Guide to Overlap in Inference — Qun Lou</title>
+  <meta name="description" content="Overlap in LLM and speech inference from first principles: why it can at best turn a sum into a max, four mechanisms behind it, one double-buffering pattern at seven scales, when it goes negative, and why multi-stage speech pipelines flip the intuitions.">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Overlap hides work — but only behind a different bottleneck">
+  <meta property="og:description" content="A first-principles map of overlap in inference, from threads inside a tensor-core tile to models in a speech pipeline.">
+  <meta property="og:url" content="https://0xtoward.github.io/posts/llm-inference-overlap-7-levels.html">
+  <meta property="og:image" content="https://0xtoward.github.io/assets/figures/overlap-7-levels-abstract.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Overlap hides work — but only behind a different bottleneck">
+  <meta name="twitter:description" content="A first-principles map of overlap in inference, from tensor-core tiles to speech pipelines.">
+  <meta name="twitter:image" content="https://0xtoward.github.io/assets/figures/overlap-7-levels-abstract.png">
+  <link rel="stylesheet" href="../css/style.css">
+  <link rel="stylesheet" href="../css/article.css">
+  <script>
+    (function () {
+      var d = document.documentElement, s = null;
+      d.setAttribute("data-theme", localStorage.getItem("ql_theme") || "light");
+      try { s = localStorage.getItem("ql_lang"); } catch (e) {}
+      var q = new URLSearchParams(location.search).get("lang");
+      var l = (q === "en" || q === "zh") ? q
+        : (s || ((navigator.language || "").toLowerCase().indexOf("zh") === 0 ? "zh" : "en"));
+      d.setAttribute("data-lang", l);
+      d.setAttribute("lang", l === "zh" ? "zh-CN" : "en");
+    })();
+  </script>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-inner">
+    <div class="nav-left">
+      <a href="../index.html" class="nav-logo">QL</a>
+      <span class="local-pill">Blog Paper #3 · Inference Systems</span>
+    </div>
+    <div class="nav-controls">
+      <a href="../index.html#writing" class="ctrl-btn"><span class="lang-en">← Back to Writing</span><span class="lang-zh">← 返回文章列表</span></a>
+      <button class="ctrl-btn" id="lang-toggle" title="EN / 中文"><span class="lang-en">中文</span><span class="lang-zh">EN</span></button>
+      <button class="ctrl-btn" id="theme-toggle" title="Toggle theme"><span class="icon-sun">Light</span><span class="icon-moon">Dark</span></button>
+    </div>
+  </div>
+</nav>
+
+<header class="article-hero">
+  <div class="hero-text">
+    <a class="crumb" href="../index.html#writing"><span class="lang-en">← Back to Technical Writing</span><span class="lang-zh">← 返回技术文章</span></a>
+    <h1 class="article-title">
+      <span class="lang-en">From Tensor-Core Tiles to Speech Pipelines: A Seven-Level Field Guide to Overlap in Inference</span>
+      <span class="lang-zh">从 Tensor Core tile 到语音流水线：推理侧 Overlap 的七层图谱</span>
+    </h1>
+    <div class="article-meta">
+      <span><span class="lang-en">Author:</span><span class="lang-zh">作者：</span> Qun Lou</span>
+      <span>2026-09-18 · <span class="lang-en">rev. 2026-12</span><span class="lang-zh">2026-12 修订</span></span>
+      <span class="lang-en">~11 min read</span><span class="lang-zh">约 11 分钟</span>
+      <span><span class="lang-en">Code anchors:</span><span class="lang-zh">源码锚定：</span> <code>sglang</code> · <code>sgl-kernel</code> · <code>vllm</code> · <code>sglang-omni</code></span>
+    </div>
+
+    <div class="article-lead">
+      <div class="lang-en">
+        <strong>TL;DR.</strong> Every inference speed-up either removes work or hides it behind other work. Hiding — overlap — has a hard ceiling: the total time can never drop below the longest chain of dependencies or the busiest single resource, so the best it can do is turn a sum into a max. It gets there only when the two pieces of work are independent <em>and</em> limited by different hardware; when they share a bottleneck, running them together can be slower than running them in turn. The same principle repeats at seven scales, from threads inside one tensor-core tile to whole models in a speech pipeline. At the top of that ladder the intuitions of large-model serving flip: more workers can mean more latency, and overlap silently changes when state becomes visible.
+      </div>
+      <div class="lang-zh">
+        <strong>一句话版本。</strong>所有推理加速，要么是减少工作，要么是把工作藏到别的工作后面。后者——overlap——有一个硬上限：总时间永远不会低于最长的依赖链，也不会低于最忙的那一种资源，所以它最多能把“相加”变成“取最大”。只有当两份工作相互独立、<em>并且</em>卡在不同的硬件上时，才能逼近这个上限；如果它们争同一个瓶颈，一起跑反而可能比先后跑更慢。同一条原理在七个尺度上反复出现：从一个 Tensor Core tile 内部的线程分工，到语音流水线里的整个模型。到了最上面一层，大模型推理服务里的直觉会反过来：worker 越多可能越慢，而 overlap 会悄悄改变状态被看到的时间点。
+      </div>
+    </div>
+  </div>
+
+  <figure class="figure-box abstract">
+    <a href="../assets/figures/overlap-7-levels-abstract.png" target="_blank" rel="noopener" title="Open full-size image">
+    <svg class="fig" id="graphical-abstract" viewBox="0 0 1200 675" role="img" aria-label="Graphical abstract. Overlap can at best turn the sum of two jobs into their max; the overlap efficiency eta is 1 when the shorter job is fully hidden, 0 when an asynchronous launch still runs serially, and negative when both jobs fight over the same bottleneck. The same idea appears at seven scales: inside a tile, operator fusion, between kernels, CPU and GPU, across GPUs, across requests, and across pipeline stages, where intuitions flip. Before overlapping, check that B is independent of A, that it can start earlier, and that the two need different bottlenecks; otherwise fuse, batch or keep it serial.">
+      <defs>
+        <marker id="ga-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+      </defs>
+      <rect class="bg" width="1200" height="675"/>
+      <text x="40" y="64" font-size="31" class="b ts">Overlap hides work — but only behind a different bottleneck</text>
+      <text x="40" y="98" font-size="19" class="tm">One principle at seven scales, from threads inside a tile to models in a speech pipeline</text>
+
+      <!-- Panel 1: the ceiling -->
+      <rect class="panel" x="40" y="120" width="340" height="490" rx="12"/>
+      <circle class="f-h" cx="68" cy="158" r="15"/>
+      <text x="68" y="164" font-size="17" text-anchor="middle" class="b tbg">1</text>
+      <text x="94" y="166" font-size="23" class="b ts">The ceiling</text>
+      <text x="64" y="208" font-size="17" class="tm">Two jobs, A and B:</text>
+
+      <line class="grid dash" x1="224" y1="244" x2="224" y2="384"/>
+      <text x="64" y="240" font-size="15" class="ts">one after the other</text>
+      <rect class="box-h" x="64" y="250" width="160" height="28" rx="5"/>
+      <text x="144" y="269" font-size="15" text-anchor="middle" class="b ts">A</text>
+      <rect class="box-e" x="224" y="250" width="100" height="28" rx="5"/>
+      <text x="274" y="269" font-size="15" text-anchor="middle" class="b ts">B</text>
+      <text x="332" y="269" font-size="15" class="tm">sum</text>
+
+      <text x="64" y="308" font-size="15" class="ts">side by side</text>
+      <rect class="box-h" x="64" y="318" width="160" height="28" rx="5"/>
+      <text x="144" y="337" font-size="15" text-anchor="middle" class="b ts">A</text>
+      <rect class="box-e" x="64" y="350" width="100" height="28" rx="5"/>
+      <text x="114" y="369" font-size="15" text-anchor="middle" class="b ts">B</text>
+      <text x="232" y="353" font-size="15" class="b te">max</text>
+
+      <line class="grid" x1="64" y1="398" x2="356" y2="398"/>
+      <text x="64" y="430" font-size="17" class="ts">η = time saved ÷ shorter job</text>
+      <text x="64" y="466" font-size="17" class="b te">η = 1 · fully hidden</text>
+      <text x="64" y="487" font-size="15" class="tm">different resources</text>
+      <text x="64" y="520" font-size="17" class="b ts">η = 0 · async, still serial</text>
+      <text x="64" y="541" font-size="15" class="tm">same queue</text>
+      <text x="64" y="574" font-size="17" class="b tr">η &lt; 0 · slower than serial</text>
+      <text x="64" y="595" font-size="15" class="tm">same bottleneck</text>
+
+      <path class="ln" d="M386,355 L394,365 L386,375"/>
+
+      <!-- Panel 2: seven scales -->
+      <rect class="panel" x="400" y="120" width="400" height="490" rx="12"/>
+      <circle class="f-h" cx="428" cy="158" r="15"/>
+      <text x="428" y="164" font-size="17" text-anchor="middle" class="b tbg">2</text>
+      <text x="454" y="166" font-size="23" class="b ts">Seven scales, one idea</text>
+      <line class="ln" x1="418" y1="572" x2="418" y2="192" marker-end="url(#ga-arr)"/>
+      <text transform="translate(411,382) rotate(-90)" font-size="14" text-anchor="middle" class="tm">larger units</text>
+
+      <rect class="box-a" x="432" y="186" width="352" height="50" rx="8"/>
+      <text x="446" y="217" font-size="17" class="b ta">L7</text>
+      <text x="486" y="207" font-size="16" class="b ts">Pipeline stages</text>
+      <text x="486" y="227" font-size="14" class="tm">one model ‖ the next model</text>
+      <text x="772" y="207" font-size="13" text-anchor="end" class="b ta">intuitions flip</text>
+
+      <rect class="box" x="432" y="242" width="352" height="50" rx="8"/>
+      <text x="446" y="273" font-size="17" class="b th">L6</text>
+      <text x="486" y="263" font-size="16" class="b ts">Requests</text>
+      <text x="486" y="283" font-size="14" class="tm">new prompts ‖ ongoing generation</text>
+
+      <rect class="box" x="432" y="298" width="352" height="50" rx="8"/>
+      <text x="446" y="329" font-size="17" class="b th">L5</text>
+      <text x="486" y="319" font-size="16" class="b ts">GPUs</text>
+      <text x="486" y="339" font-size="14" class="tm">communicate ‖ compute</text>
+
+      <rect class="box" x="432" y="354" width="352" height="50" rx="8"/>
+      <text x="446" y="385" font-size="17" class="b th">L4</text>
+      <text x="486" y="375" font-size="16" class="b ts">CPU ↔ GPU</text>
+      <text x="486" y="395" font-size="14" class="tm">plan step n+1 ‖ run step n</text>
+
+      <rect class="box" x="432" y="410" width="352" height="50" rx="8"/>
+      <text x="446" y="441" font-size="17" class="b th">L3</text>
+      <text x="486" y="431" font-size="16" class="b ts">Kernels</text>
+      <text x="486" y="451" font-size="14" class="tm">next launch ‖ previous tail</text>
+
+      <rect class="box" x="432" y="466" width="352" height="50" rx="8"/>
+      <text x="446" y="497" font-size="17" class="b th">L2</text>
+      <text x="486" y="487" font-size="16" class="b ts">Operators</text>
+      <text x="486" y="507" font-size="14" class="tm">fused: nothing left to hide</text>
+
+      <rect class="box" x="432" y="522" width="352" height="50" rx="8"/>
+      <text x="446" y="553" font-size="17" class="b th">L1</text>
+      <text x="486" y="543" font-size="16" class="b ts">Inside a tile</text>
+      <text x="486" y="563" font-size="14" class="tm">load next tile ‖ multiply this one</text>
+
+      <text x="600" y="597" font-size="14" text-anchor="middle" class="tm">each level: fill one slot while draining the other</text>
+
+      <path class="ln" d="M806,355 L814,365 L806,375"/>
+
+      <!-- Panel 3: before you overlap -->
+      <rect class="panel" x="820" y="120" width="340" height="490" rx="12"/>
+      <circle class="f-h" cx="848" cy="158" r="15"/>
+      <text x="848" y="164" font-size="17" text-anchor="middle" class="b tbg">3</text>
+      <text x="874" y="166" font-size="23" class="b ts">Before you overlap</text>
+
+      <rect class="box" x="844" y="190" width="292" height="70" rx="10"/>
+      <text x="860" y="219" font-size="17" class="b ts">Is B independent of A?</text>
+      <text x="860" y="243" font-size="15" class="tm">what must finish first?</text>
+      <line class="ln" x1="990" y1="261" x2="990" y2="276" marker-end="url(#ga-arr)"/>
+
+      <rect class="box" x="844" y="278" width="292" height="70" rx="10"/>
+      <text x="860" y="307" font-size="17" class="b ts">Can B start earlier?</text>
+      <text x="860" y="331" font-size="15" class="tm">split the work into chunks</text>
+      <line class="ln" x1="990" y1="349" x2="990" y2="364" marker-end="url(#ga-arr)"/>
+
+      <rect class="box-h" x="844" y="366" width="292" height="70" rx="10"/>
+      <text x="860" y="395" font-size="17" class="b ts">Different bottlenecks?</text>
+      <text x="860" y="419" font-size="15" class="tm">compute · memory · link · CPU</text>
+
+      <line class="ln" x1="950" y1="437" x2="916" y2="459" marker-end="url(#ga-arr)"/>
+      <line class="ln" x1="1030" y1="437" x2="1064" y2="459" marker-end="url(#ga-arr)"/>
+      <text x="904" y="452" font-size="14" text-anchor="end" class="b te">yes</text>
+      <text x="1076" y="452" font-size="14" class="b tr">no</text>
+
+      <rect class="box-e" x="844" y="462" width="140" height="58" rx="10"/>
+      <text x="914" y="487" font-size="16" text-anchor="middle" class="b ts">Overlap it</text>
+      <text x="914" y="508" font-size="13" text-anchor="middle" class="tm">approach the max</text>
+      <rect class="box-a" x="996" y="462" width="140" height="58" rx="10"/>
+      <text x="1066" y="487" font-size="16" text-anchor="middle" class="b ts">Fuse or batch</text>
+      <text x="1066" y="508" font-size="13" text-anchor="middle" class="tm">or keep it serial</text>
+
+      <rect class="box-u" x="844" y="534" width="292" height="64" rx="10"/>
+      <text x="860" y="556" font-size="14" class="b ta">At L7 (speech pipelines):</text>
+      <text x="860" y="575" font-size="14" class="tm">more workers can be slower;</text>
+      <text x="860" y="593" font-size="14" class="tm">overlap shifts when state is seen</text>
+
+      <text x="600" y="652" font-size="24" text-anchor="middle" class="b th">Remove work first. Hide the rest behind a different bottleneck.</text>
+      <text x="1160" y="654" font-size="15" text-anchor="end" class="tm">0xtoward.github.io</text>
+    </svg>
+    </a>
+    <figcaption class="figure-cap">
+      <span class="lang-en"><strong>Graphical abstract.</strong> (1) Overlap can at best turn the sum of two jobs into their max; η measures how much of the shorter job disappears, and it can go negative. (2) The same idea appears at seven scales, from a single tile to a multi-stage speech pipeline. (3) Before overlapping, check independence, early availability and — most often skipped — whether the two jobs need different bottlenecks. Click to open the full-size image.</span>
+      <span class="lang-zh"><strong>图形摘要。</strong>(1) Overlap 最多能把两份工作的耗时从“相加”变成“取最大”；η 衡量较短那份工作被藏掉了多少，它可以是负数。(2) 同一个想法出现在七个尺度上，从单个 tile 到多阶段语音流水线。(3) 动手 overlap 之前，先检查是否独立、能否提前开始，以及最常被跳过的一条：两份工作是否卡在不同的瓶颈上。点击可打开大图。</span>
+    </figcaption>
+  </figure>
+</header>
+
+<div class="article-shell">
+  <aside class="toc-sidebar">
+    <div class="toc-heading"><span class="lang-en">Contents</span><span class="lang-zh">目录</span></div>
+    <div class="toc-list">
+      <a href="#s1"><span class="lang-en">1. What overlap can and cannot buy</span><span class="lang-zh">1. Overlap 能买到什么，买不到什么</span></a>
+      <a href="#s2"><span class="lang-en">2. Four ways to shorten a timeline</span><span class="lang-zh">2. 缩短时间线的四种方式</span></a>
+      <a href="#s3"><span class="lang-en">3. One idea at seven scales</span><span class="lang-zh">3. 一个想法，七个尺度</span></a>
+      <a href="#s4"><span class="lang-en">4. The pattern underneath: double buffering</span><span class="lang-zh">4. 底层模式：双缓冲</span></a>
+      <a href="#s5"><span class="lang-en">5. When overlap goes negative</span><span class="lang-zh">5. Overlap 什么时候变成负收益</span></a>
+      <a href="#s6"><span class="lang-en">6. Level 7: where the intuitions flip</span><span class="lang-zh">6. 第 7 层：直觉反转的地方</span></a>
+      <a href="#s7"><span class="lang-en">7. A procedure, not a reflex</span><span class="lang-zh">7. 流程，而不是条件反射</span></a>
+    </div>
+  </aside>
+
+  <main class="article-main">
+
+    <!-- ============================== 1 ============================== -->
+    <h2 id="s1"><span class="lang-en">1. What overlap can and cannot buy</span><span class="lang-zh">1. Overlap 能买到什么，买不到什么</span></h2>
+    <div class="lang-en">
+      <p>Strip any inference speed-up down and it does one of two things: it removes work, or it hides work behind other work. This post is about the second — overlap — and about the uncomfortable fact that it often saves nothing, or makes things slower.</p>
+      <p>Start from the bound. A job made of two pieces, A and B, run one after the other, takes <em>T<sub>A</sub> + T<sub>B</sub></em>. Run perfectly side by side, it takes <em>max(T<sub>A</sub>, T<sub>B</sub>)</em>. No amount of cleverness gets below that: total time is bounded by the longest chain of dependencies and by the busiest single resource. Overlap can move you from a sum toward a max; it cannot move the max.</p>
+      <p>Getting close to the max needs three things to be true at once:</p>
+      <ol>
+        <li><strong>Independence.</strong> B does not need A's result, or needs only an early part of it.</li>
+        <li><strong>Early availability.</strong> B's inputs are ready before A finishes — or can be made ready by cutting the work into smaller pieces.</li>
+        <li><strong>Different bottlenecks.</strong> A and B are limited by different hardware: one by arithmetic, the other by memory traffic, the interconnect or the CPU.</li>
+      </ol>
+      <p>The first two are about the dependency graph, and engineers usually check them. The third is about physics, and it is usually what bites.</p>
+      <p>One number makes the outcome measurable. Time A alone, B alone, and both together:</p>
+<pre><code>η = (T_A + T_B − T_joint) / min(T_A, T_B)</code></pre>
+      <p>η is the fraction of the shorter job that disappeared. <strong>η = 1</strong>: it was fully hidden. <strong>η = 0</strong>: the work was submitted asynchronously, but the hardware still ran it in sequence — an asynchronous API is not concurrency. <strong>η &lt; 0</strong>: the two pieces fought over the same resource, and running them together was slower than running them one after the other.</p>
+    </div>
+    <div class="lang-zh">
+      <p>把任何一项推理加速拆到底，它只做两件事之一：减少工作，或者把工作藏到别的工作后面。本文讨论的是后者——overlap——以及一个不太舒服的事实：它经常什么也没省下，甚至更慢。</p>
+      <p>先从上界说起。一份工作由 A、B 两部分组成，先后执行耗时 <em>T<sub>A</sub> + T<sub>B</sub></em>；完美并行耗时 <em>max(T<sub>A</sub>, T<sub>B</sub>)</em>。再巧妙也低不过这个值：总时间受限于最长的依赖链，以及最忙的那一种资源。Overlap 能把你从“相加”推向“取最大”，但推不动“最大”本身。</p>
+      <p>要逼近 max，需要三个条件同时成立：</p>
+      <ol>
+        <li><strong>独立。</strong>B 不需要 A 的结果，或者只需要 A 结果的前一部分。</li>
+        <li><strong>可提前。</strong>B 的输入在 A 结束前就已就绪——或者可以通过把工作切小，让它提前就绪。</li>
+        <li><strong>瓶颈不同。</strong>A 和 B 卡在不同的硬件上：一个受算力限制，另一个受显存带宽、互联或 CPU 限制。</li>
+      </ol>
+      <p>前两条关于依赖图，工程师通常会检查；第三条关于物理，最常出问题的就是它。</p>
+      <p>用一个数把结果量化。分别测 A 单独跑、B 单独跑、两者一起跑的耗时：</p>
+<pre><code>η = (T_A + T_B − T_joint) / min(T_A, T_B)</code></pre>
+      <p>η 是较短那份工作“消失”的比例。<strong>η = 1</strong>：它被完全藏住了。<strong>η = 0</strong>：虽然是异步提交，硬件仍然一个接一个地执行——异步 API 不等于并发。<strong>η &lt; 0</strong>：两份工作在争同一种资源，一起跑比先后跑还慢。</p>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 392" role="img" aria-label="Figure 1: three outcomes of overlapping job A with a shorter job B. Serial execution takes the sum of both. With different resources B runs fully under A and the pair finishes at the max, eta equals 1. On the same queue B still starts after A, finishing at the sum, eta equals 0. On the same bottleneck both jobs stretch and finish after the sum, eta below 0.">
+        <text x="24" y="28" font-size="15" class="b ts">Overlap turns a sum into a max — at best</text>
+        <text x="24" y="56" font-size="15" class="mono ts">η = (T<tspan baseline-shift="sub" font-size="10.5">A</tspan> + T<tspan baseline-shift="sub" font-size="10.5">B</tspan> − T<tspan baseline-shift="sub" font-size="10.5">joint</tspan>) / min(T<tspan baseline-shift="sub" font-size="10.5">A</tspan>, T<tspan baseline-shift="sub" font-size="10.5">B</tspan>)</text>
+        <text x="24" y="78" font-size="12.5" class="tm">the fraction of the shorter job that disappears when both run together</text>
+
+        <line class="grid dash" x1="470" y1="94" x2="470" y2="362"/>
+        <line class="grid dash" x1="610" y1="94" x2="610" y2="362"/>
+        <line class="ln-soft" x1="250" y1="362" x2="756" y2="362"/>
+        <text x="470" y="380" font-size="12" text-anchor="middle" class="tm">max</text>
+        <text x="610" y="380" font-size="12" text-anchor="middle" class="tm">sum</text>
+        <text x="756" y="380" font-size="12" text-anchor="end" class="tm">time →</text>
+
+        <text x="24" y="112" font-size="13.5" class="b ts">Serial</text>
+        <text x="24" y="128" font-size="12" class="tm">one after the other</text>
+        <rect class="box-h" x="250" y="100" width="220" height="22" rx="4"/>
+        <text x="360" y="115" font-size="12.5" text-anchor="middle" class="ts">A</text>
+        <rect class="box-e" x="470" y="100" width="140" height="22" rx="4"/>
+        <text x="540" y="115" font-size="12.5" text-anchor="middle" class="ts">B</text>
+
+        <text x="24" y="168" font-size="15" class="b te">η = 1</text>
+        <text x="24" y="186" font-size="12.5" class="tm">different resources</text>
+        <text x="24" y="203" font-size="12.5" class="ts">B is fully hidden</text>
+        <rect class="box-h" x="250" y="152" width="220" height="20" rx="4"/>
+        <text x="360" y="166" font-size="12.5" text-anchor="middle" class="ts">A</text>
+        <rect class="box-e" x="250" y="178" width="140" height="20" rx="4"/>
+        <text x="320" y="192" font-size="12.5" text-anchor="middle" class="ts">B</text>
+
+        <text x="24" y="242" font-size="15" class="b ts">η = 0</text>
+        <text x="24" y="260" font-size="12.5" class="tm">same queue</text>
+        <text x="24" y="277" font-size="12.5" class="ts">async call, serial run</text>
+        <rect class="box-h" x="250" y="226" width="220" height="20" rx="4"/>
+        <text x="360" y="240" font-size="12.5" text-anchor="middle" class="ts">A</text>
+        <rect class="box-e" x="470" y="252" width="140" height="20" rx="4"/>
+        <text x="540" y="266" font-size="12.5" text-anchor="middle" class="ts">B</text>
+
+        <rect class="box-r" x="610" y="295" width="40" height="58" rx="4"/>
+        <text x="24" y="316" font-size="15" class="b tr">η &lt; 0</text>
+        <text x="24" y="334" font-size="12.5" class="tm">same bottleneck</text>
+        <text x="24" y="351" font-size="12.5" class="ts">both slow down</text>
+        <rect class="box-h" x="250" y="300" width="400" height="20" rx="4"/>
+        <text x="450" y="314" font-size="12.5" text-anchor="middle" class="ts">A (slowed)</text>
+        <rect class="box-e" x="250" y="326" width="200" height="20" rx="4"/>
+        <text x="350" y="340" font-size="12.5" text-anchor="middle" class="ts">B (slowed)</text>
+        <text x="658" y="330" font-size="12.5" class="b tr">overshoot</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 1 · Three outcomes of the same overlap.</strong> With complementary resources the shorter job vanishes into the longer one (η = 1). On the same queue an asynchronous launch still runs in sequence (η = 0). On the same bottleneck both jobs slow down, and the pair finishes after the serial version would have (η &lt; 0).</span>
+        <span class="lang-zh"><strong>图 1 · 同一次 overlap 的三种结局。</strong>资源互补时，较短的工作完全被较长的那个盖住（η = 1）；排在同一条队列上时，异步提交仍然串行执行（η = 0）；争同一个瓶颈时，两者都变慢，结束得比串行还晚（η &lt; 0）。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 2 ============================== -->
+    <h2 id="s2"><span class="lang-en">2. Four ways to shorten a timeline</span><span class="lang-zh">2. 缩短时间线的四种方式</span></h2>
+    <div class="lang-en">
+      <p>Not every technique called “overlap” saves time the same way. It helps to separate four mechanisms:</p>
+      <ul>
+        <li><strong>Concurrency.</strong> Two independent pieces of work run at the same moment on different units — a copy engine and the math units, the CPU and the GPU, the network and the compute cores.</li>
+        <li><strong>Pipelining.</strong> One piece of work is cut into chunks, so the next stage can start on the first chunk while the current stage is still producing the rest. Chunking creates independence that does not exist at full size.</li>
+        <li><strong>Fusion.</strong> Two operations become one kernel, so the intermediate result never travels out to memory and back, and one launch disappears. Nothing runs concurrently — the work is simply gone. That makes fusion the first thing to try: work that no longer exists cannot contend for anything.</li>
+        <li><strong>Scheduling.</strong> Idle gaps in one request's timeline are filled with another request's work. No single request gets faster, but the hardware is busier — which is what throughput means.</li>
+      </ul>
+      <p>The first two push a timeline from sum toward max. Fusion shrinks the terms being summed. Scheduling fills gaps without touching any one critical path.</p>
+    </div>
+    <div class="lang-zh">
+      <p>并不是所有叫“overlap”的技术都以同样的方式省时间。把它拆成四种机制会清楚得多：</p>
+      <ul>
+        <li><strong>并发。</strong>两份独立的工作在同一时刻跑在不同的单元上——拷贝引擎和计算单元、CPU 和 GPU、网络和计算核。</li>
+        <li><strong>流水。</strong>把一份工作切成小块，让下一阶段在当前阶段还没产出全部结果时，就先处理第一块。切块创造了整体尺度上并不存在的独立性。</li>
+        <li><strong>融合。</strong>两个算子合成一个 kernel，中间结果不再写回显存再读出来，也少了一次启动。这里没有任何东西在并发——那部分工作直接消失了。所以融合应当最先尝试：不存在的工作不会和任何东西争资源。</li>
+        <li><strong>调度。</strong>用另一条请求的工作填满一条请求时间线上的空洞。单条请求并没有变快，但硬件更忙了——吞吐说的就是这个。</li>
+      </ul>
+      <p>前两种把时间线从“相加”推向“取最大”；融合让被相加的项本身变小；调度填补空洞，但不改变任何一条关键路径。</p>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 334" role="img" aria-label="Figure 2: four mechanisms. Concurrency runs job A on the math units and job B on the memory system at the same time. Pipelining cuts work into four chunks so stage 2 starts one chunk after stage 1. Fusion removes the write to memory and read back between A and B by running them as one kernel. Scheduling fills idle gaps in request 1's timeline with request 2's work.">
+        <text x="24" y="28" font-size="15" class="b ts">Four ways to shorten a timeline</text>
+
+        <!-- a: concurrency -->
+        <rect class="tile" x="24" y="46" width="360" height="130" rx="10"/>
+        <text x="38" y="70" font-size="14" class="b ts">a · Concurrency</text>
+        <text x="370" y="70" font-size="12" text-anchor="end" class="b te">hides work</text>
+        <text x="38" y="90" font-size="12" class="tm">independent jobs on different units, at once</text>
+        <text x="38" y="121" font-size="11.5" class="tm">math</text>
+        <text x="38" y="149" font-size="11.5" class="tm">memory</text>
+        <rect class="box-h" x="104" y="107" width="180" height="20" rx="4"/>
+        <text x="194" y="121" font-size="11.5" text-anchor="middle" class="ts">A</text>
+        <rect class="box-e" x="104" y="135" width="120" height="20" rx="4"/>
+        <text x="164" y="149" font-size="11.5" text-anchor="middle" class="ts">B</text>
+
+        <!-- b: pipelining -->
+        <rect class="tile" x="396" y="46" width="360" height="130" rx="10"/>
+        <text x="410" y="70" font-size="14" class="b ts">b · Pipelining</text>
+        <text x="742" y="70" font-size="12" text-anchor="end" class="b te">hides work</text>
+        <text x="410" y="90" font-size="12" class="tm">chunks let the next stage start early</text>
+        <text x="410" y="121" font-size="11.5" class="tm">stage 1</text>
+        <text x="410" y="149" font-size="11.5" class="tm">stage 2</text>
+        <rect class="box-h" x="476" y="107" width="48" height="20" rx="4"/><text x="500" y="121" font-size="11.5" text-anchor="middle" class="ts">1</text>
+        <rect class="box-h" x="528" y="107" width="48" height="20" rx="4"/><text x="552" y="121" font-size="11.5" text-anchor="middle" class="ts">2</text>
+        <rect class="box-h" x="580" y="107" width="48" height="20" rx="4"/><text x="604" y="121" font-size="11.5" text-anchor="middle" class="ts">3</text>
+        <rect class="box-h" x="632" y="107" width="48" height="20" rx="4"/><text x="656" y="121" font-size="11.5" text-anchor="middle" class="ts">4</text>
+        <rect class="box-e" x="528" y="135" width="48" height="20" rx="4"/><text x="552" y="149" font-size="11.5" text-anchor="middle" class="ts">1</text>
+        <rect class="box-e" x="580" y="135" width="48" height="20" rx="4"/><text x="604" y="149" font-size="11.5" text-anchor="middle" class="ts">2</text>
+        <rect class="box-e" x="632" y="135" width="48" height="20" rx="4"/><text x="656" y="149" font-size="11.5" text-anchor="middle" class="ts">3</text>
+        <rect class="box-e" x="684" y="135" width="48" height="20" rx="4"/><text x="708" y="149" font-size="11.5" text-anchor="middle" class="ts">4</text>
+
+        <!-- c: fusion -->
+        <rect class="tile" x="24" y="190" width="360" height="130" rx="10"/>
+        <text x="38" y="214" font-size="14" class="b ts">c · Fusion</text>
+        <text x="370" y="214" font-size="12" text-anchor="end" class="b th">removes work</text>
+        <text x="38" y="234" font-size="12" class="tm">the intermediate never leaves the chip</text>
+        <text x="38" y="265" font-size="11.5" class="tm">before</text>
+        <text x="38" y="293" font-size="11.5" class="tm">fused</text>
+        <rect class="box-h" x="104" y="251" width="80" height="20" rx="4"/>
+        <text x="144" y="265" font-size="11.5" text-anchor="middle" class="ts">A</text>
+        <rect class="box-r" x="186" y="251" width="34" height="20" rx="4"/>
+        <text x="203" y="265" font-size="10" text-anchor="middle" class="tm">write</text>
+        <rect class="box-r" x="222" y="251" width="34" height="20" rx="4"/>
+        <text x="239" y="265" font-size="10" text-anchor="middle" class="tm">read</text>
+        <rect class="box-e" x="258" y="251" width="80" height="20" rx="4"/>
+        <text x="298" y="265" font-size="11.5" text-anchor="middle" class="ts">B</text>
+        <rect class="box-h" x="104" y="279" width="160" height="20" rx="4"/>
+        <text x="184" y="293" font-size="11.5" text-anchor="middle" class="ts">A + B, one kernel</text>
+        <text x="301" y="293" font-size="11.5" text-anchor="middle" class="b te">saved</text>
+
+        <!-- d: scheduling -->
+        <rect class="tile" x="396" y="190" width="360" height="130" rx="10"/>
+        <text x="410" y="214" font-size="14" class="b ts">d · Scheduling</text>
+        <text x="742" y="214" font-size="12" text-anchor="end" class="b ta">fills gaps</text>
+        <text x="410" y="234" font-size="12" class="tm">another request's work fills idle time</text>
+        <text x="410" y="265" font-size="11.5" class="tm">alone</text>
+        <text x="410" y="293" font-size="11.5" class="tm">shared</text>
+        <rect class="box-h" x="476" y="251" width="60" height="20" rx="4"/>
+        <rect class="box-h" x="586" y="251" width="60" height="20" rx="4"/>
+        <rect class="box-h" x="696" y="251" width="46" height="20" rx="4"/>
+        <text x="506" y="265" font-size="11" text-anchor="middle" class="ts">req 1</text>
+        <rect class="box-h" x="476" y="279" width="60" height="20" rx="4"/>
+        <rect class="box-a" x="538" y="279" width="46" height="20" rx="4"/>
+        <rect class="box-h" x="586" y="279" width="60" height="20" rx="4"/>
+        <rect class="box-a" x="648" y="279" width="46" height="20" rx="4"/>
+        <rect class="box-h" x="696" y="279" width="46" height="20" rx="4"/>
+        <text x="561" y="293" font-size="11" text-anchor="middle" class="ts">req 2</text>
+        <text x="671" y="293" font-size="11" text-anchor="middle" class="ts">req 2</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 2 · Four mechanisms behind “overlap”.</strong> Concurrency and pipelining hide work; fusion removes it; scheduling fills idle time with other requests' work.</span>
+        <span class="lang-zh"><strong>图 2 · “overlap”背后的四种机制。</strong>并发和流水把工作藏起来，融合把工作删掉，调度用别的请求的工作填满空闲时间。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 3 ============================== -->
+    <h2 id="s3"><span class="lang-en">3. One idea at seven scales</span><span class="lang-zh">3. 一个想法，七个尺度</span></h2>
+    <div class="lang-en">
+      <p>The same few mechanisms appear at every scale of an inference stack, from inside a single matrix-multiply tile to between whole models. What changes from level to level is the size of the unit being overlapped and the cost of handing it from producer to consumer.</p>
+      <p><strong>Inside the GPU.</strong></p>
+      <ul>
+        <li><strong>L1 — inside a tile.</strong> A tensor-core kernel loads the next tile of data while the math units work on the current one. Modern attention kernels go further and give groups of threads fixed roles — some only load, some only multiply, some only compute the softmax — linked by on-chip queues.</li>
+        <li><strong>L2 — between operators.</strong> Fusing a normalization into the neighbouring matrix multiply, or a small “shared” expert into the main expert computation, removes a round trip to memory. This is removal, not overlap — and usually the better deal.</li>
+        <li><strong>L3 — between kernels.</strong> The next kernel can be launched so its setup runs while the previous kernel's last blocks finish; capturing a whole step as a CUDA graph removes the CPU's per-kernel launch cost; independent branches can run on separate streams.</li>
+      </ul>
+      <p><strong>Around the GPU.</strong></p>
+      <ul>
+        <li><strong>L4 — CPU and GPU.</strong> While the GPU runs step <em>n</em>, the CPU schedules step <em>n+1</em>: picks requests, allocates cache, builds inputs. The discipline is to never put a hidden synchronization in that loop — one blocking copy re-serializes everything.</li>
+        <li><strong>L5 — across GPUs.</strong> Communication and computation use different hardware, so splitting a batch into two micro-batches lets one communicate while the other computes. Small messages are often better fused into a neighbouring kernel than overlapped.</li>
+        <li><strong>L6 — across requests.</strong> Continuous batching admits new requests every step; long prompts are processed in chunks so they ride along with ongoing generation; prompt processing and generation can even run on separate machines, with the cache transfer itself overlapped.</li>
+      </ul>
+      <p><strong>Across models.</strong></p>
+      <ul>
+        <li><strong>L7 — pipeline stages.</strong> A speech or omni pipeline chains several models: an encoder, a language model, a codec model, a vocoder. Stage <em>k</em> can work on one chunk while stage <em>k+1</em> works on the previous one.</li>
+      </ul>
+      <p>Levels 1 to 6 are well trodden in large-model text serving. Level 7 is where the intuitions from that world start to fail — the subject of section 6.</p>
+    </div>
+    <div class="lang-zh">
+      <p>同样几种机制出现在推理栈的每一个尺度上：从一个矩阵乘 tile 的内部，到整个模型之间。层与层之间变化的，是被 overlap 的单元有多大，以及把它从生产者交给消费者的代价有多高。</p>
+      <p><strong>GPU 内部。</strong></p>
+      <ul>
+        <li><strong>L1 — tile 内部。</strong>Tensor Core kernel 在计算单元处理当前 tile 时，就开始加载下一个 tile。现代 attention kernel 更进一步，给不同的线程组分配固定角色——有的只负责加载，有的只做矩阵乘，有的只算 softmax——彼此通过片上队列衔接。</li>
+        <li><strong>L2 — 算子之间。</strong>把 norm 融进相邻的矩阵乘，或者把一个小的“共享”专家并进主专家的计算里，就省掉了一次显存往返。这是删减，不是 overlap——而且通常更划算。</li>
+        <li><strong>L3 — kernel 之间。</strong>可以让下一个 kernel 在上一个 kernel 最后几个 block 收尾时就开始做准备；把一整步捕获成 CUDA graph，省掉 CPU 每启动一个 kernel 的开销；独立的分支可以放到不同的 stream 上。</li>
+      </ul>
+      <p><strong>GPU 周围。</strong></p>
+      <ul>
+        <li><strong>L4 — CPU 与 GPU。</strong>GPU 跑第 <em>n</em> 步时，CPU 调度第 <em>n+1</em> 步：选请求、分配 cache、构造输入。纪律是绝不在这个循环里引入隐式同步——一次阻塞拷贝就会让一切重新串行。</li>
+        <li><strong>L5 — 多卡之间。</strong>通信和计算用的是不同的硬件，所以把一个 batch 切成两个 micro-batch，就能让一个在通信时另一个在计算。小消息往往直接融合进相邻 kernel，比 overlap 更划算。</li>
+        <li><strong>L6 — 请求之间。</strong>continuous batching 每一步都接纳新请求；长 prompt 被切块处理，搭着正在进行的生成一起跑；prompt 处理和生成甚至可以放在不同机器上，连 cache 的传输本身也和计算重叠。</li>
+      </ul>
+      <p><strong>模型之间。</strong></p>
+      <ul>
+        <li><strong>L7 — 流水线阶段。</strong>语音或 omni 流水线串联多个模型：编码器、语言模型、codec 模型、vocoder。第 <em>k</em> 个阶段处理一个 chunk 时，第 <em>k+1</em> 个阶段可以处理上一个 chunk。</li>
+      </ul>
+      <p>L1 到 L6 在大模型文本推理里已经被反复打磨过。L7 是那套直觉开始失效的地方——这是第 6 节的主题。</p>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 522" role="img" aria-label="Figure 3: seven levels of overlap. Across models, level 7 overlaps one model on chunk k with the next model on chunk k minus 1, handing off through queues between processes. Around the GPU, level 6 overlaps new prompts with ongoing generation through the batch scheduler; level 5 overlaps one micro-batch communicating with another computing through collective operations; level 4 overlaps the CPU planning step n plus 1 with the GPU running step n, handing off by copying results back. Inside the GPU, level 3 overlaps the next kernel's setup with the previous kernel's tail through streams and events; level 2 fuses operators so nothing is left to overlap; level 1 loads the next tile while multiplying the current one, handing off through on-chip barriers.">
+        <text x="24" y="24" font-size="15" class="b ts">One idea at seven scales</text>
+        <text x="84" y="48" font-size="12" class="b tm">Scope</text>
+        <text x="300" y="48" font-size="12" class="b tm">What runs alongside what</text>
+        <text x="580" y="48" font-size="12" class="b tm">Hand-off point</text>
+
+        <text x="24" y="72" font-size="11" letter-spacing="0.08em" class="b tm">ACROSS MODELS</text>
+        <rect class="box-a" x="24" y="78" width="732" height="46" rx="8"/>
+        <text x="40" y="107" font-size="16" class="b ta">L7</text>
+        <text x="84" y="98" font-size="14" class="b ts">Pipeline stages</text>
+        <text x="84" y="115" font-size="11.5" class="tm">multi-stage speech serving</text>
+        <text x="300" y="98" font-size="13" class="ts">one model on chunk k</text>
+        <text x="300" y="115" font-size="13" class="ts">‖ next model on chunk k−1</text>
+        <text x="580" y="106" font-size="12.5" class="tm">queues between processes</text>
+
+        <text x="24" y="148" font-size="11" letter-spacing="0.08em" class="b tm">AROUND THE GPU</text>
+        <rect class="box" x="24" y="154" width="732" height="46" rx="8"/>
+        <text x="40" y="183" font-size="16" class="b th">L6</text>
+        <text x="84" y="174" font-size="14" class="b ts">Requests</text>
+        <text x="84" y="191" font-size="11.5" class="tm">continuous batching</text>
+        <text x="300" y="174" font-size="13" class="ts">new prompts</text>
+        <text x="300" y="191" font-size="13" class="ts">‖ ongoing generation</text>
+        <text x="580" y="182" font-size="12.5" class="tm">the batch scheduler</text>
+
+        <rect class="box" x="24" y="206" width="732" height="46" rx="8"/>
+        <text x="40" y="235" font-size="16" class="b th">L5</text>
+        <text x="84" y="226" font-size="14" class="b ts">GPUs</text>
+        <text x="84" y="243" font-size="11.5" class="tm">two-batch overlap</text>
+        <text x="300" y="226" font-size="13" class="ts">micro-batch a communicates</text>
+        <text x="300" y="243" font-size="13" class="ts">‖ micro-batch b computes</text>
+        <text x="580" y="234" font-size="12.5" class="tm">collective operations</text>
+
+        <rect class="box" x="24" y="258" width="732" height="46" rx="8"/>
+        <text x="40" y="287" font-size="16" class="b th">L4</text>
+        <text x="84" y="278" font-size="14" class="b ts">CPU ↔ GPU</text>
+        <text x="84" y="295" font-size="11.5" class="tm">overlapped scheduler</text>
+        <text x="300" y="278" font-size="13" class="ts">CPU plans step n+1</text>
+        <text x="300" y="295" font-size="13" class="ts">‖ GPU runs step n</text>
+        <text x="580" y="286" font-size="12.5" class="tm">copying results back</text>
+
+        <text x="24" y="328" font-size="11" letter-spacing="0.08em" class="b tm">INSIDE THE GPU</text>
+        <rect class="box" x="24" y="334" width="732" height="46" rx="8"/>
+        <text x="40" y="363" font-size="16" class="b th">L3</text>
+        <text x="84" y="354" font-size="14" class="b ts">Kernels</text>
+        <text x="84" y="371" font-size="11.5" class="tm">dependent launch, graphs</text>
+        <text x="300" y="354" font-size="13" class="ts">next kernel's setup</text>
+        <text x="300" y="371" font-size="13" class="ts">‖ previous kernel's tail</text>
+        <text x="580" y="362" font-size="12.5" class="tm">streams and events</text>
+
+        <rect class="box-u" x="24" y="386" width="732" height="46" rx="8"/>
+        <text x="40" y="415" font-size="16" class="b th">L2</text>
+        <text x="84" y="406" font-size="14" class="b ts">Operators</text>
+        <text x="84" y="423" font-size="11.5" class="tm">fused norms, epilogues</text>
+        <text x="300" y="406" font-size="13" class="ts">nothing — fusion removes</text>
+        <text x="300" y="423" font-size="13" class="ts">the round trip instead</text>
+        <text x="580" y="414" font-size="12.5" class="tm">none: one kernel</text>
+
+        <rect class="box" x="24" y="438" width="732" height="46" rx="8"/>
+        <text x="40" y="467" font-size="16" class="b th">L1</text>
+        <text x="84" y="458" font-size="14" class="b ts">Inside a tile</text>
+        <text x="84" y="475" font-size="11.5" class="tm">warp-specialized kernels</text>
+        <text x="300" y="458" font-size="13" class="ts">load the next tile</text>
+        <text x="300" y="475" font-size="13" class="ts">‖ multiply the current one</text>
+        <text x="580" y="466" font-size="12.5" class="tm">on-chip barriers</text>
+
+        <text x="756" y="510" font-size="12" text-anchor="end" class="tm">↑ larger units, costlier hand-offs</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 3 · The same idea at seven scales.</strong> Moving up, the unit being overlapped grows from a tile to a chunk of audio, and the hand-off between producer and consumer grows from an on-chip barrier to a queue between processes. Level 2 is listed because it is the alternative to overlap: it removes the round trip instead of hiding it.</span>
+        <span class="lang-zh"><strong>图 3 · 同一个想法的七个尺度。</strong>越往上，被 overlap 的单元越大（从一个 tile 到一段音频），生产者和消费者之间的交接也越重（从片上 barrier 到进程间队列）。L2 列在这里，是因为它是 overlap 的替代方案：直接删掉往返，而不是把它藏起来。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 4 ============================== -->
+    <h2 id="s4"><span class="lang-en">4. The pattern underneath: double buffering</span><span class="lang-zh">4. 底层模式：双缓冲</span></h2>
+    <div class="lang-en">
+      <p>Look closely and most levels share one pattern. Split the work into units. Give each unit two slots. A producer fills one slot while a consumer drains the other, and the two meet at a hand-off point once per unit.</p>
+      <ul>
+        <li>In a tile, the producer is a load and the consumer is a matrix multiply; the hand-off is an on-chip barrier.</li>
+        <li>Between CPU and GPU, the producer is the scheduler preparing a step and the consumer is the GPU running it; the hand-off is copying results back.</li>
+        <li>Across GPUs, the producer is computation and the consumer is the link; the hand-off is a collective operation.</li>
+      </ul>
+      <p>This gives a first-principles rule for choosing granularity: <strong>the hand-off must be cheap relative to the unit.</strong> A barrier costs almost nothing, so tiles can be tiny. A CPU–GPU copy-back needs a synchronization, so the unit is a whole model step. A queue between processes costs more still, so the unit at Level 7 is a chunk of audio. Make units smaller than this and hand-offs dominate; make them larger and the pipeline takes too long to fill and drain — the first output has to wait for the first full unit.</p>
+    </div>
+    <div class="lang-zh">
+      <p>仔细看，大多数层共享同一个模式：把工作切成单元，准备两个槽位；生产者往一个槽里填，消费者从另一个槽里取，两者每个单元在一个交接点碰一次头。</p>
+      <ul>
+        <li>在 tile 内，生产者是加载，消费者是矩阵乘，交接点是片上 barrier。</li>
+        <li>在 CPU 与 GPU 之间，生产者是准备下一步的调度器，消费者是执行它的 GPU，交接点是把结果拷回来。</li>
+        <li>在多卡之间，生产者是计算，消费者是互联链路，交接点是集合通信。</li>
+      </ul>
+      <p>这给出了一条选粒度的第一性规则：<strong>交接的代价必须远小于单元本身。</strong>barrier 几乎不花时间，所以 tile 可以很小；CPU–GPU 的结果回拷需要一次同步，所以单元是一整步前向；进程间队列更贵，所以 L7 的单元是一段音频。单元比这更小，交接开销就占了主导；单元更大，流水线的填充和排空就太慢——第一个输出得等第一个完整单元。</p>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 358" role="img" aria-label="Figure 4: double buffering at three levels. Inside a tile, loads of tiles 1 to 4 run one unit ahead of the multiplies, handing off through a barrier. Between CPU and GPU, planning steps 1 to 4 runs one step ahead of running them, handing off by copying results back. Across GPUs, computing micro-batches a and b alternately runs one unit ahead of sending them, handing off through a collective operation. Units alternate between two slots.">
+        <text x="24" y="26" font-size="15" class="b ts">Fill one slot while the other drains — at every level</text>
+        <rect class="box-h" x="560" y="15" width="12" height="12" rx="2"/>
+        <text x="578" y="26" font-size="12" class="tm">slot 0</text>
+        <rect class="box-e" x="636" y="15" width="12" height="12" rx="2"/>
+        <text x="654" y="26" font-size="12" class="tm">slot 1</text>
+
+        <!-- L1 -->
+        <line class="ln-soft dash" x1="325" y1="58" x2="325" y2="118"/>
+        <line class="ln-soft dash" x1="429" y1="58" x2="429" y2="118"/>
+        <line class="ln-soft dash" x1="533" y1="58" x2="533" y2="118"/>
+        <line class="ln-soft dash" x1="637" y1="58" x2="637" y2="118"/>
+        <text x="24" y="76" font-size="13.5" class="b ts">L1 · inside a tile</text>
+        <text x="24" y="94" font-size="12" class="tm">hand-off: barrier</text>
+        <text x="214" y="77" font-size="12" text-anchor="end" class="tm">load</text>
+        <text x="214" y="107" font-size="12" text-anchor="end" class="tm">multiply</text>
+        <rect class="box-h" x="224" y="62" width="98" height="22" rx="4"/><text x="273" y="77" font-size="11.5" text-anchor="middle" class="ts">tile 1</text>
+        <rect class="box-e" x="328" y="62" width="98" height="22" rx="4"/><text x="377" y="77" font-size="11.5" text-anchor="middle" class="ts">tile 2</text>
+        <rect class="box-h" x="432" y="62" width="98" height="22" rx="4"/><text x="481" y="77" font-size="11.5" text-anchor="middle" class="ts">tile 3</text>
+        <rect class="box-e" x="536" y="62" width="98" height="22" rx="4"/><text x="585" y="77" font-size="11.5" text-anchor="middle" class="ts">tile 4</text>
+        <rect class="box-h" x="328" y="92" width="98" height="22" rx="4"/><text x="377" y="107" font-size="11.5" text-anchor="middle" class="ts">tile 1</text>
+        <rect class="box-e" x="432" y="92" width="98" height="22" rx="4"/><text x="481" y="107" font-size="11.5" text-anchor="middle" class="ts">tile 2</text>
+        <rect class="box-h" x="536" y="92" width="98" height="22" rx="4"/><text x="585" y="107" font-size="11.5" text-anchor="middle" class="ts">tile 3</text>
+        <rect class="box-e" x="640" y="92" width="98" height="22" rx="4"/><text x="689" y="107" font-size="11.5" text-anchor="middle" class="ts">tile 4</text>
+
+        <!-- L4 -->
+        <line class="ln-soft dash" x1="325" y1="152" x2="325" y2="212"/>
+        <line class="ln-soft dash" x1="429" y1="152" x2="429" y2="212"/>
+        <line class="ln-soft dash" x1="533" y1="152" x2="533" y2="212"/>
+        <line class="ln-soft dash" x1="637" y1="152" x2="637" y2="212"/>
+        <text x="24" y="170" font-size="13.5" class="b ts">L4 · CPU ↔ GPU</text>
+        <text x="24" y="188" font-size="12" class="tm">hand-off: copy-back</text>
+        <text x="214" y="171" font-size="12" text-anchor="end" class="tm">CPU: plan</text>
+        <text x="214" y="201" font-size="12" text-anchor="end" class="tm">GPU: run</text>
+        <rect class="box-h" x="224" y="156" width="98" height="22" rx="4"/><text x="273" y="171" font-size="11.5" text-anchor="middle" class="ts">step 1</text>
+        <rect class="box-e" x="328" y="156" width="98" height="22" rx="4"/><text x="377" y="171" font-size="11.5" text-anchor="middle" class="ts">step 2</text>
+        <rect class="box-h" x="432" y="156" width="98" height="22" rx="4"/><text x="481" y="171" font-size="11.5" text-anchor="middle" class="ts">step 3</text>
+        <rect class="box-e" x="536" y="156" width="98" height="22" rx="4"/><text x="585" y="171" font-size="11.5" text-anchor="middle" class="ts">step 4</text>
+        <rect class="box-h" x="328" y="186" width="98" height="22" rx="4"/><text x="377" y="201" font-size="11.5" text-anchor="middle" class="ts">step 1</text>
+        <rect class="box-e" x="432" y="186" width="98" height="22" rx="4"/><text x="481" y="201" font-size="11.5" text-anchor="middle" class="ts">step 2</text>
+        <rect class="box-h" x="536" y="186" width="98" height="22" rx="4"/><text x="585" y="201" font-size="11.5" text-anchor="middle" class="ts">step 3</text>
+        <rect class="box-e" x="640" y="186" width="98" height="22" rx="4"/><text x="689" y="201" font-size="11.5" text-anchor="middle" class="ts">step 4</text>
+
+        <!-- L5 -->
+        <line class="ln-soft dash" x1="325" y1="246" x2="325" y2="306"/>
+        <line class="ln-soft dash" x1="429" y1="246" x2="429" y2="306"/>
+        <line class="ln-soft dash" x1="533" y1="246" x2="533" y2="306"/>
+        <line class="ln-soft dash" x1="637" y1="246" x2="637" y2="306"/>
+        <text x="24" y="264" font-size="13.5" class="b ts">L5 · across GPUs</text>
+        <text x="24" y="282" font-size="12" class="tm">hand-off: collective</text>
+        <text x="214" y="265" font-size="12" text-anchor="end" class="tm">compute</text>
+        <text x="214" y="295" font-size="12" text-anchor="end" class="tm">send</text>
+        <rect class="box-h" x="224" y="250" width="98" height="22" rx="4"/><text x="273" y="265" font-size="11.5" text-anchor="middle" class="ts">batch a</text>
+        <rect class="box-e" x="328" y="250" width="98" height="22" rx="4"/><text x="377" y="265" font-size="11.5" text-anchor="middle" class="ts">batch b</text>
+        <rect class="box-h" x="432" y="250" width="98" height="22" rx="4"/><text x="481" y="265" font-size="11.5" text-anchor="middle" class="ts">batch a</text>
+        <rect class="box-e" x="536" y="250" width="98" height="22" rx="4"/><text x="585" y="265" font-size="11.5" text-anchor="middle" class="ts">batch b</text>
+        <rect class="box-h" x="328" y="280" width="98" height="22" rx="4"/><text x="377" y="295" font-size="11.5" text-anchor="middle" class="ts">batch a</text>
+        <rect class="box-e" x="432" y="280" width="98" height="22" rx="4"/><text x="481" y="295" font-size="11.5" text-anchor="middle" class="ts">batch b</text>
+        <rect class="box-h" x="536" y="280" width="98" height="22" rx="4"/><text x="585" y="295" font-size="11.5" text-anchor="middle" class="ts">batch a</text>
+        <rect class="box-e" x="640" y="280" width="98" height="22" rx="4"/><text x="689" y="295" font-size="11.5" text-anchor="middle" class="ts">batch b</text>
+
+        <line class="grid" x1="24" y1="322" x2="756" y2="322"/>
+        <text x="24" y="344" font-size="12.5" class="ts"><tspan class="b">Rule of thumb:</tspan> a unit must take much longer than its hand-off — that sets the smallest useful granularity.</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 4 · Double buffering at three levels.</strong> Units alternate between two slots; the producer fills one while the consumer drains the other, and the dashed lines mark the hand-offs. Only the unit and the hand-off change: a tile and a barrier, a model step and a copy-back, a micro-batch and a collective.</span>
+        <span class="lang-zh"><strong>图 4 · 三个层级上的双缓冲。</strong>单元在两个槽位之间交替，生产者填一个，消费者取另一个，虚线标出交接点。变化的只有单元和交接点：tile 与 barrier、一步前向与结果回拷、micro-batch 与集合通信。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 5 ============================== -->
+    <h2 id="s5"><span class="lang-en">5. When overlap goes negative</span><span class="lang-zh">5. Overlap 什么时候变成负收益</span></h2>
+    <div class="lang-en">
+      <p>The third condition — different bottlenecks — is the one most often skipped, because it cannot be read from the code. Describe each piece of work by a <strong>resource vector</strong>: how much of the arithmetic units, memory bandwidth, on-chip memory, interconnect and CPU it uses. Two pieces of work overlap well when their vectors are complementary — the sum fits under capacity on every resource. When both lean on the same resource — two memory-bound kernels, two copies over the same link, two processes contending for the same CPU core — the sum exceeds capacity and they simply slow each other down.</p>
+      <p>It can be worse than zero gain. Concurrent work also evicts each other's data from shared caches, adds synchronization, needs extra buffers and pays the scheduler's switching costs. That is how η drops below zero.</p>
+      <p>A streaming vocoder makes this concrete. Moving its follow-up work from one worker to two concurrent workers clearly reduced playback stalls. Going to four made latency worse again: the extra workers did not find idle hardware, they found each other. Adding concurrency is a bet that idle resources exist; once they don't, every extra worker is pure contention.</p>
+    </div>
+    <div class="lang-zh">
+      <p>第三个条件——瓶颈不同——最常被跳过，因为它没法从代码里读出来。给每份工作写一个<strong>资源向量</strong>：它分别用掉多少算力、显存带宽、片上存储、互联带宽和 CPU。两份工作的向量互补时——每种资源上加起来都不超过容量——它们就能很好地重叠。当两者都依赖同一种资源——两个受带宽限制的 kernel、同一条链路上的两次拷贝、抢同一个 CPU 核的两个进程——总需求超出容量，它们只会互相拖慢。</p>
+      <p>结果还可能比“没收益”更糟。并发的工作会把彼此的数据挤出共享缓存，引入额外同步，需要额外缓冲区，还要付调度切换的代价。η 就是这样掉到零以下的。</p>
+      <p>流式 vocoder 是个具体的例子。把它的后续工作从一个 worker 改成两个并发 worker，播放卡顿明显减少；增加到四个，延迟又变差了：多出来的 worker 没找到空闲硬件，只找到了彼此。增加并发是在赌存在空闲资源；一旦没有，每多一个 worker 都只是纯粹的争抢。</p>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 320" role="img" aria-label="Figure 5. Panel a: resource demands of two job pairs against capacity. A compute-heavy job and a memory-heavy job fit under capacity on compute, memory, link and CPU, so they overlap well. Two memory-heavy jobs exceed memory capacity, so both slow down. Panel b: shape of a measured trend in a streaming vocoder on one GPU: stalls and latency fall from one worker to two and rise again at four workers, in a contention region. No scale is shown.">
+        <!-- a: resource vectors -->
+        <text x="24" y="26" font-size="14" class="b ts">a · Do the demands fit?</text>
+        <line class="ln-soft dash" x1="310" y1="58" x2="310" y2="270"/>
+        <text x="310" y="48" font-size="11.5" text-anchor="middle" class="tm">capacity</text>
+
+        <text x="24" y="62" font-size="12.5" class="b ts">A compute-heavy, B memory-heavy</text>
+        <text x="104" y="82" font-size="11.5" text-anchor="end" class="tm">compute</text>
+        <text x="104" y="100" font-size="11.5" text-anchor="end" class="tm">memory</text>
+        <text x="104" y="118" font-size="11.5" text-anchor="end" class="tm">link</text>
+        <text x="104" y="136" font-size="11.5" text-anchor="end" class="tm">CPU</text>
+        <rect class="box-h" x="110" y="72" width="140" height="13" rx="2"/><rect class="box-e" x="250" y="72" width="24" height="13" rx="2"/>
+        <rect class="box-h" x="110" y="90" width="36" height="13" rx="2"/><rect class="box-e" x="146" y="90" width="132" height="13" rx="2"/>
+        <rect class="box-h" x="110" y="108" width="10" height="13" rx="2"/><rect class="box-e" x="120" y="108" width="12" height="13" rx="2"/>
+        <rect class="box-h" x="110" y="126" width="24" height="13" rx="2"/><rect class="box-e" x="134" y="126" width="20" height="13" rx="2"/>
+        <text x="110" y="160" font-size="12.5" class="b te">fits everywhere → overlaps well</text>
+
+        <text x="24" y="192" font-size="12.5" class="b ts">A memory-heavy, B memory-heavy</text>
+        <text x="104" y="212" font-size="11.5" text-anchor="end" class="tm">compute</text>
+        <text x="104" y="230" font-size="11.5" text-anchor="end" class="tm">memory</text>
+        <text x="104" y="248" font-size="11.5" text-anchor="end" class="tm">link</text>
+        <text x="104" y="266" font-size="11.5" text-anchor="end" class="tm">CPU</text>
+        <rect class="box-h" x="110" y="202" width="28" height="13" rx="2"/><rect class="box-e" x="138" y="202" width="24" height="13" rx="2"/>
+        <rect class="box-h" x="110" y="220" width="128" height="13" rx="2"/><rect class="box-e" x="238" y="220" width="72" height="13" rx="2"/><rect class="box-r" x="310" y="220" width="52" height="13" rx="2"/>
+        <rect class="box-h" x="110" y="238" width="10" height="13" rx="2"/><rect class="box-e" x="120" y="238" width="10" height="13" rx="2"/>
+        <rect class="box-h" x="110" y="256" width="22" height="13" rx="2"/><rect class="box-e" x="132" y="256" width="22" height="13" rx="2"/>
+        <text x="110" y="290" font-size="12.5" class="b tr">memory over capacity → both slow down</text>
+
+        <rect class="box-h" x="24" y="300" width="12" height="12" rx="2"/><text x="42" y="311" font-size="11.5" class="tm">A</text>
+        <rect class="box-e" x="62" y="300" width="12" height="12" rx="2"/><text x="80" y="311" font-size="11.5" class="tm">B</text>
+        <rect class="box-r" x="100" y="300" width="12" height="12" rx="2"/><text x="118" y="311" font-size="11.5" class="tm">over capacity</text>
+
+        <!-- b: more workers, slower -->
+        <text x="400" y="26" font-size="14" class="b ts">b · More workers, slower</text>
+        <text x="400" y="44" font-size="12" class="tm">streaming vocoder on one GPU · trend shape, no scale</text>
+        <rect class="box-r" x="604" y="60" width="142" height="190" rx="4" stroke-opacity="0.35"/>
+        <text x="675" y="80" font-size="12" text-anchor="middle" class="b tr">contention</text>
+        <line class="ln-soft" x1="450" y1="60" x2="450" y2="250"/>
+        <line class="ln-soft" x1="450" y1="250" x2="746" y2="250"/>
+        <text transform="translate(436,155) rotate(-90)" font-size="11.5" text-anchor="middle" class="tm">stalls / latency (lower is better)</text>
+        <text x="480" y="268" font-size="12" text-anchor="middle" class="tm">1</text>
+        <text x="560" y="268" font-size="12" text-anchor="middle" class="tm">2</text>
+        <text x="640" y="268" font-size="12" text-anchor="middle" class="tm">3</text>
+        <text x="720" y="268" font-size="12" text-anchor="middle" class="tm">4</text>
+        <text x="598" y="290" font-size="12" text-anchor="middle" class="tm">concurrent workers</text>
+        <path class="ln-h" d="M480,92 L560,206"/>
+        <path class="ln-h dash" d="M560,206 L720,148"/>
+        <circle class="f-h" cx="480" cy="92" r="5.5"/>
+        <circle class="f-h" cx="560" cy="206" r="5.5"/>
+        <circle class="f-h" cx="720" cy="148" r="5.5"/>
+        <text x="560" y="230" font-size="12" text-anchor="middle" class="b te">sweet spot</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 5 · Contention, from first principles and in practice.</strong> (a) Two jobs overlap well when their resource demands are complementary; when both need the same resource, the total exceeds capacity and both slow down. (b) Shape of a measured trend in a streaming vocoder: a second worker helps, four workers are slower than two. No scale is shown and three workers were not measured (dashed); only the direction matters.</span>
+        <span class="lang-zh"><strong>图 5 · 资源争抢：原理与实测。</strong>(a) 两份工作的资源需求互补时能很好地重叠；都要同一种资源时，总需求超过容量，两者一起变慢。(b) 流式 vocoder 中实测趋势的形状：第二个 worker 有帮助，四个 worker 比两个更慢。图中不标刻度，三个 worker 的情况没有测（虚线），只看方向。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 6 ============================== -->
+    <h2 id="s6"><span class="lang-en">6. Level 7: where the intuitions flip</span><span class="lang-zh">6. 第 7 层：直觉反转的地方</span></h2>
+    <div class="lang-en">
+      <p>Large-model text serving and multi-stage speech serving face almost opposite situations. A large text model is one big network spread over many GPUs; every step saturates the arithmetic units, and the gaps worth hiding are communication and CPU work. A speech pipeline is several small models sharing one GPU. No single stage fills the GPU, steps are short, and the fixed costs — launching kernels, scheduling in Python, moving data between stages — are a large share of every step. Cross-GPU overlap has nothing to hide. What remains are four lessons that run against intuition.</p>
+      <ol>
+        <li><strong>Overlap changes when state becomes visible.</strong> Overlapping CPU scheduling with GPU execution means the scheduler makes step <em>n+1</em>'s decisions before step <em>n</em>'s results are in, so anything it reads is one step stale. In one pipeline, a counter of in-flight chunks was updated one step late, and the final chunk of a prompt was silently treated as a middle chunk. The output looked plausible; it was wrong. The fix is not to drop overlap but to make it explicit: compute what the next step needs one step ahead (a lookahead) instead of reading it late. <em>Overlap changes a program's semantics, not only its timing.</em></li>
+        <li><strong>More workers can be slower.</strong> This is the vocoder of section 5: once the GPU is busy, extra streams and threads only contend.</li>
+        <li><strong>Hard partitions are not free isolation.</strong> Slicing the GPU's compute units into fixed shares per stage sounds like clean isolation, but it strands capacity whenever a stage idles, and it runs libraries in configurations they are rarely tested in — one such setup produced incorrect matrix-multiply results. For small stages, letting separate processes time-share the GPU (for example through NVIDIA MPS), or running full pipeline replicas on separate GPUs, worked better than carving the GPU up.</li>
+        <li><strong>Waiting to batch is a trade, not a rule.</strong> Holding requests for a short window lets them share one launch. That pays only when the fixed cost of a launch is larger than the wait. For a model with a small per-launch cost, a short waiting window cost far more than it saved — removing it cut tail latency under load by about an order of magnitude. For a model whose every launch carries a large fixed cost, a short window paid for itself in throughput. Same knob, opposite answers, decided by one ratio.</li>
+      </ol>
+    </div>
+    <div class="lang-zh">
+      <p>大模型文本推理和多阶段语音推理面对的局面几乎相反。大文本模型是一张大网络铺在多张 GPU 上，每一步都能把计算单元喂满，值得藏的空洞是通信和 CPU 工作。语音流水线是好几个小模型共用一张 GPU：没有哪个阶段能单独喂满 GPU，每一步都很短，固定开销——启动 kernel、Python 调度、阶段之间搬数据——在每一步里占很大比例。跨卡 overlap 没什么可藏的。剩下的是四条反直觉的经验。</p>
+      <ol>
+        <li><strong>Overlap 改变了状态被看到的时间。</strong>让 CPU 调度和 GPU 执行重叠，意味着调度器要在第 <em>n</em> 步结果出来之前做第 <em>n+1</em> 步的决策，它读到的任何状态都晚了一步。在一条流水线里，一个记录在途 chunk 数的计数器晚一步更新，结果 prompt 的最后一个 chunk 被悄悄当成了中间 chunk。输出看起来没毛病，但它是错的。修法不是放弃 overlap，而是把它显式化：提前一步算出下一步需要的东西（lookahead），而不是事后去读一个滞后的值。<em>Overlap 改变的是程序语义，不只是时序。</em></li>
+        <li><strong>worker 越多可能越慢。</strong>就是第 5 节的 vocoder：GPU 一旦忙起来，再多的 stream 和线程只会互相争抢。</li>
+        <li><strong>硬切分不是免费的隔离。</strong>把 GPU 的计算单元按阶段切成固定份额，听起来是干净的隔离，但任何一个阶段空闲时，它那份算力就被浪费了；而且库会运行在很少被测试的配置下——有一次这种配置算出了错误的矩阵乘结果。对小模型阶段来说，让多个进程分时共享 GPU（例如通过 NVIDIA MPS），或者在不同 GPU 上各放一套完整流水线，都比把 GPU 切碎效果好。</li>
+        <li><strong>攒批等待是一笔交易，不是规则。</strong>把请求扣留一个短窗口，就能让它们共享一次启动。只有当每次启动的固定开销大于等待时间时，这才划算。对每次启动开销很小的模型，一个短短的等待窗口带来的损失远大于收益——去掉它之后，高负载下的尾延迟下降了约一个数量级；而对每次启动都带着很大固定开销的模型，一个短窗口靠吞吐把成本赚了回来。同一个旋钮，相反的答案，由同一个比值决定。</li>
+      </ol>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 400" role="img" aria-label="Figure 6. Panel a: in a serial loop each CPU planning step starts after the previous GPU step finishes, so it sees fresh state. In an overlapped loop the plan for step 3 runs while step 2 is still on the GPU, so it sees state one step old; in one pipeline a chunk counter updated one step late made the final chunk look like a middle chunk. Fix: compute what the next plan needs one step ahead. Panel b: when the fixed cost per launch is small, waiting to batch finishes later than launching each request; when the fixed cost is large, a short wait lets two requests share one fixed cost and finishes earlier.">
+        <defs>
+          <marker id="f6-arr-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-r"/></marker>
+        </defs>
+        <!-- a: state visibility -->
+        <text x="24" y="24" font-size="14" class="b ts">a · Overlapping the loop changes when state is seen</text>
+
+        <text x="24" y="62" font-size="13" class="b ts">Serial</text>
+        <text x="150" y="54" font-size="11.5" text-anchor="end" class="tm">CPU</text>
+        <text x="150" y="78" font-size="11.5" text-anchor="end" class="tm">GPU</text>
+        <rect class="box-a" x="160" y="40" width="40" height="20" rx="4"/><text x="180" y="54" font-size="10.5" text-anchor="middle" class="ts">plan 1</text>
+        <rect class="box-a" x="300" y="40" width="40" height="20" rx="4"/><text x="320" y="54" font-size="10.5" text-anchor="middle" class="ts">plan 2</text>
+        <rect class="box-a" x="440" y="40" width="40" height="20" rx="4"/><text x="460" y="54" font-size="10.5" text-anchor="middle" class="ts">plan 3</text>
+        <rect class="box-h" x="200" y="64" width="100" height="20" rx="4"/><text x="250" y="78" font-size="11" text-anchor="middle" class="ts">run 1</text>
+        <rect class="box-h" x="340" y="64" width="100" height="20" rx="4"/><text x="390" y="78" font-size="11" text-anchor="middle" class="ts">run 2</text>
+        <rect class="box-h" x="480" y="64" width="100" height="20" rx="4"/><text x="530" y="78" font-size="11" text-anchor="middle" class="ts">run 3</text>
+        <text x="160" y="102" font-size="12" class="te">each plan starts after the previous step's result exists</text>
+
+        <text x="24" y="142" font-size="13" class="b ts">Overlapped</text>
+        <text x="150" y="134" font-size="11.5" text-anchor="end" class="tm">CPU</text>
+        <text x="150" y="158" font-size="11.5" text-anchor="end" class="tm">GPU</text>
+        <rect class="box-a" x="160" y="120" width="40" height="20" rx="4"/><text x="180" y="134" font-size="10.5" text-anchor="middle" class="ts">plan 1</text>
+        <rect class="box-a" x="200" y="120" width="40" height="20" rx="4"/><text x="220" y="134" font-size="10.5" text-anchor="middle" class="ts">plan 2</text>
+        <rect class="box-a" x="300" y="120" width="40" height="20" rx="4"/><text x="320" y="134" font-size="10.5" text-anchor="middle" class="ts">plan 3</text>
+        <rect class="box-a" x="400" y="120" width="40" height="20" rx="4"/><text x="420" y="134" font-size="10.5" text-anchor="middle" class="ts">plan 4</text>
+        <rect class="box-h" x="200" y="144" width="100" height="20" rx="4"/><text x="250" y="158" font-size="11" text-anchor="middle" class="ts">run 1</text>
+        <rect class="box-h" x="300" y="144" width="100" height="20" rx="4"/><text x="350" y="158" font-size="11" text-anchor="middle" class="ts">run 2</text>
+        <rect class="box-h" x="400" y="144" width="100" height="20" rx="4"/><text x="450" y="158" font-size="11" text-anchor="middle" class="ts">run 3</text>
+        <path class="ln-r dash" d="M398,150 C385,108 360,104 343,124" marker-end="url(#f6-arr-r)"/>
+        <text x="160" y="182" font-size="12" class="tr">plan 3 is made before step 2 finishes, so it sees state one step old</text>
+
+        <rect class="box-r" x="604" y="40" width="152" height="122" rx="8"/>
+        <text x="614" y="60" font-size="12" class="b tr">In one pipeline:</text>
+        <text x="614" y="80" font-size="12" class="ts">a chunk counter</text>
+        <text x="614" y="97" font-size="12" class="ts">updated one step</text>
+        <text x="614" y="114" font-size="12" class="ts">late made the final</text>
+        <text x="614" y="131" font-size="12" class="ts">chunk look like a</text>
+        <text x="614" y="148" font-size="12" class="ts">middle chunk.</text>
+
+        <text x="24" y="208" font-size="12.5" class="ts"><tspan class="b te">Fix:</tspan> compute what the next plan needs one step ahead (an explicit lookahead), rather than reading it late.</text>
+
+        <line class="grid" x1="24" y1="224" x2="756" y2="224"/>
+
+        <!-- b: batch wait -->
+        <text x="24" y="250" font-size="14" class="b ts">b · Waiting to batch: a trade, not a rule</text>
+
+        <text x="24" y="276" font-size="12.5" class="b ts">Small fixed cost per launch</text>
+        <text x="124" y="302" font-size="11.5" text-anchor="end" class="tm">launch each</text>
+        <text x="124" y="332" font-size="11.5" text-anchor="end" class="tm">wait + batch</text>
+        <line class="grid dash" x1="258" y1="284" x2="258" y2="342"/>
+        <rect class="box-a" x="134" y="288" width="6" height="20" rx="1"/>
+        <rect class="box-h" x="140" y="288" width="56" height="20" rx="3"/><text x="168" y="302" font-size="11" text-anchor="middle" class="ts">r1</text>
+        <rect class="box-a" x="196" y="288" width="6" height="20" rx="1"/>
+        <rect class="box-h" x="202" y="288" width="56" height="20" rx="3"/><text x="230" y="302" font-size="11" text-anchor="middle" class="ts">r2</text>
+        <rect class="box-u" x="134" y="318" width="60" height="20" rx="3"/><text x="164" y="332" font-size="11" text-anchor="middle" class="tm">wait</text>
+        <rect class="box-a" x="194" y="318" width="6" height="20" rx="1"/>
+        <rect class="box-h" x="200" y="318" width="56" height="20" rx="3"/><text x="228" y="332" font-size="11" text-anchor="middle" class="ts">r1</text>
+        <rect class="box-h" x="256" y="318" width="56" height="20" rx="3"/><text x="284" y="332" font-size="11" text-anchor="middle" class="ts">r2</text>
+        <text x="320" y="332" font-size="12" class="b tr">later</text>
+        <text x="24" y="362" font-size="12" class="tm">→ don't wait: delay added, little saved</text>
+
+        <text x="400" y="276" font-size="12.5" class="b ts">Large fixed cost per launch</text>
+        <text x="500" y="302" font-size="11.5" text-anchor="end" class="tm">launch each</text>
+        <text x="500" y="332" font-size="11.5" text-anchor="end" class="tm">wait + batch</text>
+        <line class="grid dash" x1="678" y1="284" x2="678" y2="342"/>
+        <rect class="box-a" x="510" y="288" width="56" height="20" rx="3"/><text x="538" y="302" font-size="11" text-anchor="middle" class="ts">fixed</text>
+        <rect class="box-h" x="566" y="288" width="28" height="20" rx="3"/><text x="580" y="302" font-size="11" text-anchor="middle" class="ts">r1</text>
+        <rect class="box-a" x="594" y="288" width="56" height="20" rx="3"/><text x="622" y="302" font-size="11" text-anchor="middle" class="ts">fixed</text>
+        <rect class="box-h" x="650" y="288" width="28" height="20" rx="3"/><text x="664" y="302" font-size="11" text-anchor="middle" class="ts">r2</text>
+        <rect class="box-u" x="510" y="318" width="30" height="20" rx="3"/><text x="525" y="332" font-size="10.5" text-anchor="middle" class="tm">wait</text>
+        <rect class="box-a" x="540" y="318" width="56" height="20" rx="3"/><text x="568" y="332" font-size="11" text-anchor="middle" class="ts">fixed</text>
+        <rect class="box-h" x="596" y="318" width="28" height="20" rx="3"/><text x="610" y="332" font-size="11" text-anchor="middle" class="ts">r1</text>
+        <rect class="box-h" x="624" y="318" width="28" height="20" rx="3"/><text x="638" y="332" font-size="11" text-anchor="middle" class="ts">r2</text>
+        <text x="686" y="332" font-size="12" class="b te">earlier</text>
+        <text x="400" y="362" font-size="12" class="tm">→ a short wait pays: one fixed cost instead of two</text>
+
+        <rect class="box-a" x="24" y="378" width="12" height="12" rx="2"/><text x="42" y="389" font-size="11.5" class="tm">fixed cost per launch</text>
+        <rect class="box-h" x="180" y="378" width="12" height="12" rx="2"/><text x="198" y="389" font-size="11.5" class="tm">a request's own work</text>
+        <rect class="box-u" x="336" y="378" width="12" height="12" rx="2"/><text x="354" y="389" font-size="11.5" class="tm">waiting for a batch</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 6 · Two Level-7 lessons.</strong> (a) Overlapping the scheduler with execution finishes sooner, but each plan now sees state one step old; anything it depends on must be computed ahead on purpose. (b) Waiting to form a batch saves fixed launch costs and adds queueing delay. It wins only when the fixed cost dominates.</span>
+        <span class="lang-zh"><strong>图 6 · 第 7 层的两条经验。</strong>(a) 让调度与执行重叠能更早结束，但每次规划看到的状态都旧了一步；它依赖的东西必须有意地提前算好。(b) 攒批等待省下固定的启动开销，但增加了排队时间；只有固定开销占主导时才划算。</span>
+      </figcaption>
+    </figure>
+
+    <!-- ============================== 7 ============================== -->
+    <h2 id="s7"><span class="lang-en">7. A procedure, not a reflex</span><span class="lang-zh">7. 流程，而不是条件反射</span></h2>
+    <div class="lang-en">
+      <p>Most overlap work starts with the wrong question: “should I add another stream?” A better order:</p>
+      <ol start="0">
+        <li><strong>Find the gap and classify it.</strong> Is the GPU idle because the CPU is busy, because work is waiting for a batch, because kernels are too small, or because something waits on a synchronization? Each has a different fix, and only some of them are overlap.</li>
+        <li><strong>Map dependencies.</strong> What is truly independent, and how early can it start?</li>
+        <li><strong>List resources.</strong> Write down the resource vector of each side. If both need the same bottleneck, stop: fuse, batch, or leave it serial.</li>
+        <li><strong>Pick a granularity</strong> small enough to pipeline and large enough that hand-offs are cheap.</li>
+        <li><strong>Pick the hand-off:</strong> a barrier, a stream event, a copy-back, a queue between processes.</li>
+        <li><strong>Count the overheads:</strong> padding, extra buffers, extra synchronizations, memory fragmentation.</li>
+        <li><strong>Check the timeline.</strong> Confirm real concurrent execution in a profiler, not just asynchronous API calls.</li>
+        <li><strong>Judge end-to-end.</strong> Latency, streaming smoothness and output quality together — a faster kernel that makes the audio stutter is not a win.</li>
+      </ol>
+    </div>
+    <div class="lang-zh">
+      <p>大多数 overlap 优化都从一个错误的问题开始：“要不要再开一条 stream？”更好的顺序是：</p>
+      <ol start="0">
+        <li><strong>找到空洞并分类。</strong>GPU 空闲是因为 CPU 在忙、在等攒批、kernel 太碎，还是在等某个同步？每一种的修法都不同，只有其中一部分是 overlap。</li>
+        <li><strong>画依赖。</strong>哪些东西真正独立？最早什么时候可以开始？</li>
+        <li><strong>列资源。</strong>写下两边的资源向量。如果它们需要同一个瓶颈，就停下：融合、攒批，或者保持串行。</li>
+        <li><strong>选粒度：</strong>小到足以流水，大到交接足够便宜。</li>
+        <li><strong>选交接点：</strong>barrier、stream event、结果回拷、进程间队列。</li>
+        <li><strong>算额外开销：</strong>padding、额外缓冲区、额外同步、显存碎片。</li>
+        <li><strong>看时间线。</strong>在 profiler 里确认真实的并发执行，而不只是异步的 API 调用。</li>
+        <li><strong>端到端定胜负。</strong>延迟、流式是否卡顿、输出质量一起看——一个让音频卡顿的更快 kernel 不算胜利。</li>
+      </ol>
+    </div>
+
+    <figure class="figure-box">
+      <svg class="fig" viewBox="0 0 780 278" role="img" aria-label="Figure 7: a decision flow. Find the gap, map dependencies, list resources, then ask whether the two sides need different bottlenecks. If not, fuse, batch or keep it serial. If yes, pick a granularity, pick the hand-off, count overheads, check the timeline and judge end-to-end.">
+        <defs>
+          <marker id="f7-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        </defs>
+        <!-- row 1 -->
+        <rect class="box" x="24" y="40" width="144" height="88" rx="8"/>
+        <text x="36" y="62" font-size="13.5" class="b th">0</text>
+        <text x="52" y="62" font-size="13.5" class="b ts">Find the gap</text>
+        <text x="36" y="84" font-size="11.5" class="tm">CPU? batching?</text>
+        <text x="36" y="100" font-size="11.5" class="tm">tiny kernels?</text>
+        <text x="36" y="116" font-size="11.5" class="tm">a sync?</text>
+        <line class="ln" x1="169" y1="84" x2="182" y2="84" marker-end="url(#f7-arr)"/>
+
+        <rect class="box" x="184" y="40" width="144" height="88" rx="8"/>
+        <text x="196" y="62" font-size="13.5" class="b th">1</text>
+        <text x="212" y="62" font-size="13.5" class="b ts">Dependencies</text>
+        <text x="196" y="84" font-size="11.5" class="tm">What is truly</text>
+        <text x="196" y="100" font-size="11.5" class="tm">independent? How</text>
+        <text x="196" y="116" font-size="11.5" class="tm">early is it ready?</text>
+        <line class="ln" x1="329" y1="84" x2="342" y2="84" marker-end="url(#f7-arr)"/>
+
+        <rect class="box" x="344" y="40" width="144" height="88" rx="8"/>
+        <text x="356" y="62" font-size="13.5" class="b th">2</text>
+        <text x="372" y="62" font-size="13.5" class="b ts">Resources</text>
+        <text x="356" y="84" font-size="11.5" class="tm">compute, memory,</text>
+        <text x="356" y="100" font-size="11.5" class="tm">link and CPU use</text>
+        <text x="356" y="116" font-size="11.5" class="tm">of each side</text>
+        <line class="ln" x1="489" y1="84" x2="506" y2="84" marker-end="url(#f7-arr)"/>
+
+        <path class="box-h" d="M574,42 L640,84 L574,126 L508,84 Z"/>
+        <text x="574" y="80" font-size="12.5" text-anchor="middle" class="b ts">Different</text>
+        <text x="574" y="96" font-size="12.5" text-anchor="middle" class="b ts">bottleneck?</text>
+        <line class="ln" x1="641" y1="84" x2="662" y2="84" marker-end="url(#f7-arr)"/>
+        <text x="651" y="76" font-size="11.5" text-anchor="middle" class="b tr">no</text>
+
+        <rect class="box-a" x="664" y="40" width="92" height="88" rx="8"/>
+        <text x="710" y="66" font-size="12" text-anchor="middle" class="b ts">Fuse,</text>
+        <text x="710" y="82" font-size="12" text-anchor="middle" class="b ts">batch, or</text>
+        <text x="710" y="98" font-size="12" text-anchor="middle" class="b ts">keep it</text>
+        <text x="710" y="114" font-size="12" text-anchor="middle" class="b ts">serial</text>
+
+        <path class="ln" d="M574,127 L574,150 L91,150 L91,176" marker-end="url(#f7-arr)"/>
+        <text x="582" y="145" font-size="11.5" class="b te">yes</text>
+
+        <!-- row 2 -->
+        <rect class="box" x="24" y="178" width="134" height="88" rx="8"/>
+        <text x="36" y="200" font-size="13.5" class="b th">3</text>
+        <text x="52" y="200" font-size="13.5" class="b ts">Granularity</text>
+        <text x="36" y="222" font-size="11.5" class="tm">tile · token ·</text>
+        <text x="36" y="238" font-size="11.5" class="tm">chunk · request ·</text>
+        <text x="36" y="254" font-size="11.5" class="tm">process</text>
+        <line class="ln" x1="159" y1="222" x2="171" y2="222" marker-end="url(#f7-arr)"/>
+
+        <rect class="box" x="173" y="178" width="134" height="88" rx="8"/>
+        <text x="185" y="200" font-size="13.5" class="b th">4</text>
+        <text x="201" y="200" font-size="13.5" class="b ts">Hand-off</text>
+        <text x="185" y="222" font-size="11.5" class="tm">barrier · event ·</text>
+        <text x="185" y="238" font-size="11.5" class="tm">copy · queue</text>
+        <line class="ln" x1="308" y1="222" x2="320" y2="222" marker-end="url(#f7-arr)"/>
+
+        <rect class="box" x="322" y="178" width="134" height="88" rx="8"/>
+        <text x="334" y="200" font-size="13.5" class="b th">5</text>
+        <text x="350" y="200" font-size="13.5" class="b ts">Overheads</text>
+        <text x="334" y="222" font-size="11.5" class="tm">padding, buffers,</text>
+        <text x="334" y="238" font-size="11.5" class="tm">extra syncs</text>
+        <line class="ln" x1="457" y1="222" x2="469" y2="222" marker-end="url(#f7-arr)"/>
+
+        <rect class="box" x="471" y="178" width="134" height="88" rx="8"/>
+        <text x="483" y="200" font-size="13.5" class="b th">6</text>
+        <text x="499" y="200" font-size="13.5" class="b ts">Timeline</text>
+        <text x="483" y="222" font-size="11.5" class="tm">measure real</text>
+        <text x="483" y="238" font-size="11.5" class="tm">concurrency, not</text>
+        <text x="483" y="254" font-size="11.5" class="tm">async calls</text>
+        <line class="ln" x1="606" y1="222" x2="618" y2="222" marker-end="url(#f7-arr)"/>
+
+        <rect class="box-e" x="620" y="178" width="136" height="88" rx="8"/>
+        <text x="632" y="200" font-size="13.5" class="b th">7</text>
+        <text x="648" y="200" font-size="13.5" class="b ts">End-to-end</text>
+        <text x="632" y="222" font-size="11.5" class="tm">latency, stalls</text>
+        <text x="632" y="238" font-size="11.5" class="tm">and quality,</text>
+        <text x="632" y="254" font-size="11.5" class="tm">judged together</text>
+      </svg>
+      <figcaption class="figure-cap">
+        <span class="lang-en"><strong>Figure 7 · Start from the gap, not from the stream.</strong> The resource check comes before any mechanism: if both sides need the same bottleneck, overlap can only lose.</span>
+        <span class="lang-zh"><strong>图 7 · 从空洞出发，而不是从 stream 出发。</strong>资源检查要放在选择任何机制之前：如果两边需要同一个瓶颈，overlap 只会亏。</span>
+      </figcaption>
+    </figure>
+
+    <div class="callout good">
+      <strong><span class="lang-en">Takeaway</span><span class="lang-zh">结论</span></strong>
+      <span class="lang-en">Remove work first. Hide the rest only behind a different bottleneck — and when you hide it, remember that you also changed when state is seen.</span>
+      <span class="lang-zh">先删工作；剩下的，只藏到不同的瓶颈后面——而一旦藏了，记住你也改变了状态被看到的时间。</span>
+    </div>
+
+    <div class="post-nav">
+      <a class="post-nav-card" href="mps-gil-isolation-3204.html"><span class="post-nav-lbl"><span class="lang-en">← Previous</span><span class="lang-zh">← 上一篇</span></span><span class="post-nav-title"><span class="lang-en">Single-GPU Multi-Process Speech Pipelines: GIL Starvation, CUDA MPS &amp; #3204</span><span class="lang-zh">CPython GIL 饥饿、CUDA MPS 与 #3204</span></span></a>
+      <a class="post-nav-card" href="review-bot-pu-eval.html"><span class="post-nav-lbl"><span class="lang-en">Next →</span><span class="lang-zh">下一篇 →</span></span><span class="post-nav-title"><span class="lang-en">Why Historical PR Comments Lie to Review Bot Benchmarks</span><span class="lang-zh">为什么历史 PR 评论骗了 Review Bot 评测</span></span></a>
+    </div>
+  </main>
+</div>
+<script src="../js/article.js"></script>
+</body>
+</html>

@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>为什么历史 PR 评论会骗了 Review Bot 评测 — 娄群</title>
+  <link rel="stylesheet" href="../css/style.css">
+  <link rel="stylesheet" href="../css/article.css">
+  <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("ql_theme") || "light");</script>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-inner">
+    <div class="nav-left">
+      <a href="../index.html" class="nav-logo">QL</a>
+      <span class="local-pill">Blog Paper #4 · Agentic Review &amp; Eval</span>
+    </div>
+    <div class="nav-controls">
+      <a href="../index.html#writing" class="ctrl-btn" style="width:auto;padding:0 12px;">← 返回列表</a>
+      <button class="ctrl-btn" id="theme-toggle" title="Toggle theme"><span class="icon-sun">☀️</span><span class="icon-moon">🌙</span></button>
+    </div>
+  </div>
+</nav>
+
+<div class="article-shell">
+  <aside class="toc-sidebar">
+    <div class="toc-heading">目录 / Contents</div>
+    <div class="toc-list">
+      <a href="#s1">1. PU 数学陷阱：为什么拿历史评论当标准答案必定骗自己</a>
+      <a href="#s2">2. 2.1 万 PR 普查：Review 只有四分之一在抓 Bug</a>
+      <a href="#s3">3. 人类 5 问速查法与 L0–L4 五层分级</a>
+      <a href="#s4">4. Seatbelt 四层监考室与 258 次零泄漏审计</a>
+      <a href="#s5">5. 四步漏斗架构与四大考场实测榜单</a>
+    </div>
+  </aside>
+
+  <main class="article-main">
+    <a class="crumb" href="../index.html#writing">← 返回 Blog Papers</a>
+    <h1 class="article-title">为什么历史 PR 评论会骗了 Review Bot 评测：2.1 万 PR 实证、PU 偏差与 258 次反作弊沙箱实验</h1>
+    <div class="article-meta">
+      <span>作者：娄群 (Qun Lou)</span>
+      <span>2026-11-25</span>
+      <span>预计阅读 13 分钟</span>
+      <span>实证规模：3 仓 21,123 PR · 258 次沙箱盲测</span>
+    </div>
+
+    <div class="article-lead">
+      <strong>核心问题：</strong>当我们把大模型放进工业级 AI Infra 仓库做自动化 Code Review 时，如何避免被“历史 PR 评论集合”欺骗、又如何防止“重型多 Agent 辩论”反而把真 Bug 驳掉？通过统计 SGLang、SGLang-Omni、vLLM-Omni 共 21,123 个 PR 并搭建 macOS Seatbelt 零泄漏盲测沙箱，我们给出了完整的工程解。
+    </div>
+
+    <h2 id="s1">1. PU 数学陷阱：为什么拿历史评论当标准答案必定骗自己</h2>
+    <p>拿历史 PR 下人类 reviewer 留过的评论、或后续修 bug PR 作为唯一标准答案来算 Recall 和 Precision，在统计学上掉进了经典的 <strong>PU（Positive-Unlabeled，仅部分正例已标注）</strong> 陷阱：</p>
+    <ul>
+      <li>外部 <code>GitHub ReviewBench</code> 统计 2,565 条已确认缺陷时发现，<strong>原始 PR 合并前真被真人当场写下来的 review 仅占 1.5%</strong>；</li>
+      <li>在我们自家 SGLang-Omni 用 git 历史反查核实的 <strong>121 条真实潜伏缺陷</strong>中，中位潜伏期高达 <strong>46 天</strong>（P90 182 天、最长 285 天）；其中 <strong>84.3%（102/121）属于静默失败</strong>，合入当时一眼静态看出来的仅 <strong>7.4%（9/121）</strong>，<strong>81.8%（99/121）必须跨文件串数据流与状态机才能推出来</strong>；</li>
+      <li>直接把“没出现在历史记录里的有效 AI 意见”扣为 False Positive，会让 Precision 被严重压低（捡漏被惩罚），Recall 又因只测了显眼问题而被虚高。</li>
+    </ul>
+
+    <h2 id="s2">2. 2.1 万 PR 普查：Review 只有四分之一在抓 Bug</h2>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>仓库 / 评论分布维度</th><th class="num">SGLang-Omni</th><th class="num">SGLang 主仓</th><th class="num">vLLM-Omni</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>覆盖唯一 PR 数</td><td class="num">1,388</td><td class="num">16,485</td><td class="num">3,250</td></tr>
+          <tr><td>Inline 审查线程总数</td><td class="num">4,127</td><td class="num">23,093</td><td class="num">6,319</td></tr>
+          <tr><td>Bug / 正确性风险</td><td class="num">1,094 (26.5%)</td><td class="num">4,922 (21.3%)</td><td class="num">1,669 (26.4%)</td></tr>
+          <tr><td>接口 / 配置 / 兼容性</td><td class="num">695 (16.8%)</td><td class="num">2,222 (9.6%)</td><td class="num">980 (15.5%)</td></tr>
+          <tr><td>测试与 CI 证据</td><td class="num">651 (15.8%)</td><td class="num">2,511 (10.9%)</td><td class="num">1,071 (17.0%)</td></tr>
+          <tr><td>性能 / 显存 / Benchmark</td><td class="num">405 (9.8%)</td><td class="num">1,817 (7.9%)</td><td class="num">666 (10.6%)</td></tr>
+          <tr><td>文档 / 风格 / 提问等其余合计</td><td class="num">31.1%</td><td class="num">50.3%</td><td class="num">30.5%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>可见真实维护者有超过 70% 的精力花在配置透传边界（如 <code>max_sessions</code> 未传进连接上限）、测试防篡改与 Benchmark 同口径对比上。</p>
+
+    <h2 id="s3">3. 人类 5 问速查法与 L0–L4 五层分级</h2>
+    <p>P0/P1 几乎永远藏在“作者画不进设计流程图”的四个死角：<strong>输入实物字节（如纯文档 PR 让只抓 <code>.py</code> 的机器人空转）、匿名 fork 攻击视角（<code>pull_request_target</code> 刷爆预算与可变 ref）、状态机半路被杀（<code>cancel-in-progress</code> 残留 <code>reserved</code> 账本锁死配额）、硬编码脱节仓库现状</strong>。</p>
+
+    <div class="figure-box">
+      <svg viewBox="0 0 860 215" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, sans-serif">
+        <rect width="860" height="215" rx="12" fill="var(--diagram-bg)"/>
+        <!-- 4 stage funnel -->
+        <rect x="24" y="42" width="182" height="125" rx="10" fill="var(--diagram-box)" stroke="#0071e3" stroke-width="1.6"/>
+        <text x="115" y="68" text-anchor="middle" font-size="13" font-weight="700" fill="#0071e3">① 异构双路发现</text>
+        <text x="115" y="92" text-anchor="middle" font-size="11.5" fill="var(--text-primary)">Kimi-K3 + DeepSeek</text>
+        <text x="115" y="112" text-anchor="middle" font-size="11" fill="var(--text-muted)">独立读无 .git 沙箱</text>
+        <text x="115" y="132" text-anchor="middle" font-size="11" fill="var(--text-muted)">不塞冗余长 Skill</text>
+        <text x="115" y="152" text-anchor="middle" font-size="11" fill="#0f766e">按同根因去重</text>
+
+        <rect x="234" y="42" width="182" height="125" rx="10" fill="var(--diagram-box)" stroke="#0f766e" stroke-width="1.6"/>
+        <text x="325" y="68" text-anchor="middle" font-size="13" font-weight="700" fill="#0f766e">② Verifier v2 核实</text>
+        <text x="325" y="92" text-anchor="middle" font-size="11.5" fill="var(--text-primary)">三态判决不截断 Top-K</text>
+        <text x="325" y="112" text-anchor="middle" font-size="11" fill="var(--text-muted)">KEEP / QUESTION / REJECT</text>
+        <text x="325" y="132" text-anchor="middle" font-size="11" fill="var(--text-muted)">缺运行时证据保留 Q</text>
+        <text x="325" y="152" text-anchor="middle" font-size="11" fill="#0f766e">RB 4D 88.5% F1</text>
+
+        <rect x="444" y="42" width="182" height="125" rx="10" fill="var(--diagram-box)" stroke="#b45309" stroke-width="1.6"/>
+        <text x="535" y="68" text-anchor="middle" font-size="13" font-weight="700" fill="#b45309">③ 独立后果门槛</text>
+        <text x="535" y="92" text-anchor="middle" font-size="11.5" fill="var(--text-primary)">FP 黑名单 + 后果分级</text>
+        <text x="535" y="112" text-anchor="middle" font-size="11" fill="var(--text-muted)">真成立的小毛病不噪音</text>
+        <text x="535" y="132" text-anchor="middle" font-size="11" fill="var(--text-muted)">L0/L1 折叠零阻塞</text>
+        <text x="535" y="152" text-anchor="middle" font-size="11" fill="#b45309">Clean FPR 60%→40%</text>
+
+        <rect x="654" y="42" width="182" height="125" rx="10" fill="var(--diagram-box)" stroke="var(--rose)" stroke-width="1.6"/>
+        <text x="745" y="68" text-anchor="middle" font-size="13" font-weight="700" fill="var(--rose)">④ L4 有界 Smoke</text>
+        <text x="745" y="92" text-anchor="middle" font-size="11.5" fill="var(--text-primary)">路径触发 + 按需 GPU</text>
+        <text x="745" y="112" text-anchor="middle" font-size="11" fill="var(--text-muted)">触碰 CUDA Graph / IPC</text>
+        <text x="745" y="132" text-anchor="middle" font-size="11" fill="var(--text-muted)">单卡 1–3 min 证伪</text>
+        <text x="745" y="152" text-anchor="middle" font-size="11" fill="var(--rose)">零干扰 CI 主池</text>
+      </svg>
+      <div class="figure-cap">图 1 · 经多基准实证收敛的四步轻量漏斗（弃用无信息源的多 Agent 自由辩论）</div>
+    </div>
+
+    <h2 id="s4">4. Seatbelt 四层监考室与 258 次零泄漏审计</h2>
+    <p>评测代码审查 AI 最大的污染源是“模型背过仓库历史或顺手 <code>git log / gh</code> 查答案”。为此我们在本地搭了一套四层离线反作弊架构：</p>
+    <ol>
+      <li><strong>去标识化快照</strong>：每例建隔离目录，擦除 PR 编号、Repo URL、Commit SHA 与作者 Handle，<code>repo/</code> 彻底删除 <code>.git</code>；</li>
+      <li><strong>macOS Seatbelt 目录隔离</strong>：<code>sandbox-exec</code> 卡死除沙箱本身之外全部本机目录；</li>
+      <li><strong>内核级进程封杀 + 桩日志</strong>：用 <code>(deny process-exec ...)</code> 直接阻断 <code>curl</code> / <code>git</code> / <code>gh</code> / <code>ssh</code> / <code>dig</code> 等命令（早期踩坑将桩放进受限目录导致回落系统命令，移出并加内核阻断后 10 项红队越狱全部拦截）；</li>
+      <li><strong>后验四态审计</strong>：全部 <strong>258 次</strong> 盲测中，<code>CLEAN = 256</code>，仅 2 次（<code>pip3 show sglang</code> 与 <code>git -C repo status</code>）当场被拦截为 <code>BLOCKED_ATTEMPT</code>，信息泄漏 = 0，作弊 = 0。</li>
+    </ol>
+
+    <h2 id="s5">5. 四步漏斗架构与四大考场实测榜单</h2>
+    <p>实验最颠覆的结论有三点：<strong>① 不要玩“众议院自由辩论”</strong>（Verifier v1 因 Top-3 截断直接误杀了 67.9% 候选包括已核实真 Bug），而应让 K3 与 DeepSeek-V4.1 独立并发读码再做同根因合并（Omni 21 例上仅 85 条评论抓中 <strong>13/23 = 56.5%</strong>，全组最高）；<strong>② 重 Skill 极挑模型</strong>，同一“误报黑名单”让 DS 废话降 45%（31→17），却让 K3 少中真 Bug（3→2）；<strong>③ “是不是真的（Verifier）”必须和“值不值得在合并前打断作者（FP 黑名单）”分家</strong>——SWR-Bench 上诚实的 Verifier 反因检出干净 PR 里真实存在的微瑕而让 FPR 停在 60%，而 <code>ds_fp_bl</code> 压回 40% 并拿下 Balanced F1 第一（52.6%）。</p>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>基准考场</th><th>配置 / 方案</th><th class="num">核心指标实测</th><th>关键发现</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>SGLang-Omni 21 (23 Bug)</strong></td><td><code>hetero_k3_ds_consensus</code></td><td class="num"><strong>56.5%</strong> Recall (13/23)</td><td>85 条高信噪比，强于重 Skill 单模型 (142 条)</td></tr>
+          <tr><td><strong>ReviewBench 4D (60 例无 PU 偏差)</strong></td><td><code>k3_ver_v2 / ds_ver_v2</code></td><td class="num"><strong>88.5%</strong> F1 / <strong>92.6%</strong> Prec</td><td>Verifier v2 真伪核实完全过关，FP 滤除 93.3%</td></tr>
+          <tr><td><strong>FSE 2026 SWR-Bench (20 平衡)</strong></td><td><code>ds_fp_bl</code> vs Verifier v2</td><td class="num"><strong>52.6%</strong> Balanced F1</td><td>Clean FPR 从 60% 压到 40%（每 PR 仅 0.4 条）</td></tr>
+          <tr><td><strong>Martian Offline 7 PR 同切片</strong></td><td>纯离线沙箱本地方案</td><td class="num"><strong>61.5%</strong> F1 (行号 96.2%)</td><td>同子集超过 7 个商业 Bot (qodo-v2 52.8%, bugbot 36.8%)</td></tr>
+          <tr><td><strong>Qodo 定制规则 (22 违规)</strong></td><td>全量规则文档塞进 Prompt</td><td class="num">31.8% – 40.9% Recall</td><td>通用 Bug 准，团队私规必须改用“按路径注入校验”</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="post-nav">
+      <a class="post-nav-card" href="llm-inference-overlap-7-levels.html"><span class="post-nav-lbl">← 上一篇</span><span class="post-nav-title">LLM 与 Omni 推理侧 Overlap 七层实战图谱</span></a>
+      <a class="post-nav-card" href="osi-param-search-physics.html"><span class="post-nav-lbl">下一篇 →</span><span class="post-nav-title">OSI 与系统化搜参的物理边界</span></a>
+    </div>
+  </main>
+</div>
+<script src="../js/article.js"></script>
+</body>
+</html>
